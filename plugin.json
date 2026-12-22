@@ -1,0 +1,8 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "roam-claude-code",
+	"version": "0.1.0",
+	"title": "Claude Code for Pi Roam",
+	"description": "Use the local Claude Code CLI as a model provider on a single-user Pi. Roam owns the conversation and executes tools.",
+	"requires": ["pi.providers", "pi.harness"]
+}
