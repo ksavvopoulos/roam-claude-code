@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { type Message, normalizeContext } from "@earendil-works/pi-roam/v1/worker";
-import { MODELS } from "../models.ts";
+import { modelsFromDiscovery } from "../models.ts";
 import { claudeStream } from "../transport/stream.ts";
 
 function reply(res: ServerResponse, tool: boolean) {
@@ -22,7 +22,7 @@ function reply(res: ServerResponse, tool: boolean) {
 			id: tool ? "msg_first" : "msg_second",
 			type: "message",
 			role: "assistant",
-			model: "claude-sonnet-5",
+			model: "claude-opus-5-5",
 			content: [],
 			usage,
 			stop_reason: null,
@@ -55,7 +55,7 @@ test(
 	async (t) => {
 		const dir = await mkdtemp(join(tmpdir(), "roam-wire-"));
 		t.after(() => rm(dir, { recursive: true, force: true }));
-		const calls: { inventory: boolean; replay: boolean }[] = [];
+		const calls: { inventory: boolean; replay: boolean; model: string }[] = [];
 		const server = createServer(async (req, res) => {
 			if (req.method !== "POST" || req.url?.split("?")[0] !== "/v1/messages") {
 				res.writeHead(404).end();
@@ -66,6 +66,7 @@ test(
 			const input = JSON.parse(Buffer.concat(chunks).toString());
 			const replay = JSON.stringify(input.messages).includes("roam-supplied-result");
 			calls.push({
+				model: input.model,
 				inventory: input.tools?.some((tool: { name: string }) => tool.name === "mcp__pi__probe"),
 				replay,
 			});
@@ -100,8 +101,10 @@ process.execve(bin,[bin,...process.argv.slice(2)],{...process.env,HOME:home,CLAU
 		);
 		process.env.ROAM_CLAUDE_BIN = shim;
 		const stream = claudeStream(fileURLToPath(new URL("../transport/inert-mcp.mjs", import.meta.url)), t.signal);
+		const [pinned] = modelsFromDiscovery([{ value: "claude-opus-5-5" }]);
+		assert.ok(pinned);
 		const ask = (messages: Message[]) =>
-			stream(MODELS[1]!, normalizeContext({ messages }), { timeoutMs: 15000 }).result();
+			stream(pinned, normalizeContext({ messages }), { timeoutMs: 15000 }).result();
 		const messages: Message[] = [
 			{
 				role: "system",
@@ -135,8 +138,8 @@ process.execve(bin,[bin,...process.argv.slice(2)],{...process.env,HOME:home,CLAU
 		assert.equal(second.stopReason, "stop", second.errorMessage);
 		assert.deepEqual(second.content, [{ type: "text", text: "Wire test complete" }]);
 		assert.deepEqual(calls, [
-			{ inventory: true, replay: false },
-			{ inventory: true, replay: true },
+			{ inventory: true, replay: false, model: pinned.id },
+			{ inventory: true, replay: true, model: pinned.id },
 		]);
 	},
 );

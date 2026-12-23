@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { isRetryableAssistantError, normalizeContext } from "@earendil-works/pi-roam/v1/worker";
-import { MODELS } from "../models.ts";
+import { FALLBACK_MODELS } from "../models.ts";
 import { isSubscription } from "../transport/login.ts";
 import { claudeStream } from "../transport/stream.ts";
 
@@ -13,7 +13,7 @@ process.env.ANTHROPIC_BASE_URL = "https://example.invalid";
 const inventory = fileURLToPath(new URL("../transport/inert-mcp.mjs", import.meta.url));
 const generate = (text: string, lifetime = new AbortController(), signal?: AbortSignal) =>
 	claudeStream(inventory, lifetime.signal)(
-		MODELS[0]!,
+		FALLBACK_MODELS[0]!,
 		normalizeContext({ messages: [{ role: "user", content: text, timestamp: 0 }] }),
 		{ signal, timeoutMs: 5000 },
 	);

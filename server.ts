@@ -6,26 +6,40 @@ import {
 	defineFacet,
 	epochNow,
 	invalid,
+	type JsonValue,
 	method,
 	obj,
 	PI_WORKSPACE,
 	type PiRoamPrincipal,
+	unknown,
 	until,
 } from "@earendil-works/pi-roam/v1";
-import { ModelProviderInfo, ModelsRefreshedAt, type PromptCache } from "@earendil-works/pi-roam/v1/providers";
+import { ModelId, ModelProviderInfo, ModelsRefreshedAt, type PromptCache } from "@earendil-works/pi-roam/v1/providers";
 import { RolePersons, Things, thingServer } from "@earendil-works/pi-roam/v1/server";
-import { ModelDefinitions, ModelRows, modelInfo, modelRows } from "@earendil-works/pi-roam/v1/server/providers";
+import {
+	ModelDefinitions,
+	ModelRows,
+	modelDefinition,
+	modelInfo,
+	modelRows,
+} from "@earendil-works/pi-roam/v1/server/providers";
 import { ClaudeCode } from "./contract.ts";
-import { MODELS, NAME, PROVIDER } from "./models.ts";
+import { type ClaudeModel, FALLBACK_MODELS, NAME, PROVIDER } from "./models.ts";
 import { claudePlugin } from "./plugin.ts";
+import { discoverModels } from "./transport/discovery.ts";
 import { checkLogin } from "./transport/login.ts";
 
 const Catalog = claudePlugin.local("catalog", {
-	version: 1,
+	version: 2,
 	params: {},
-	members: { rows: ModelRows, info: ModelProviderInfo, checked: ModelsRefreshedAt, refresh: method(obj({})) },
+	members: {
+		rows: ModelRows,
+		info: ModelProviderInfo,
+		checked: ModelsRefreshedAt,
+		refresh: method(obj({})),
+		definition: method(obj({ model: ModelId }), unknown()),
+	},
 });
-const summaries = MODELS.map(modelInfo);
 const cache: PromptCache = { retention: "short", warm: false };
 
 async function soleOwner(ctx: Ctx<PiRoamPrincipal>) {
@@ -48,14 +62,19 @@ export default defineFacet((host, facet) => {
 			catalog: { kind: "listed" },
 		});
 		const checked = self.writable<ModelsRefreshedAt>({ kind: "never" });
+		const models = self.writable<readonly ClaudeModel[]>([]);
+		// Only the latest refresh may publish, even if an earlier CLI finishes later.
+		let latest = 0;
 		const refresh = async (signal?: AbortSignal) => {
-			const signedIn = await checkLogin(signal).then(
-				() => true,
-				() => false,
-			);
+			const revision = ++latest;
+			const login = await checkLogin(signal).catch(() => undefined);
+			const found = login ? await discoverModels(login, signal) : [];
 			signal?.throwIfAborted();
-			info.set({ ...info.value, status: signedIn ? "signedIn" : "signInAgain" });
-			checked.set({ kind: "refreshed", at: epochNow() });
+			if (revision !== latest) return null;
+			const fallback = models.value.length ? models.value : FALLBACK_MODELS;
+			models.set(!login ? [] : found.length ? found : fallback);
+			info.set({ ...info.value, status: login ? "signedIn" : "signInAgain" });
+			checked.set(found.length ? { kind: "refreshed", at: epochNow() } : { kind: "never" });
 			return null;
 		};
 		self.open(
@@ -67,8 +86,12 @@ export default defineFacet((host, facet) => {
 			checked: self.derive([checked], ([value]) => value),
 			rows: modelRows(
 				self,
-				self.derive([info], ([value]) => (value.status === "signedIn" ? summaries : [])),
+				self.derive([models], ([items]) => items.map(modelInfo)),
 			),
+			definition: async ({ model }) => {
+				const match = models.value.find((item) => item.id === model);
+				return match ? modelDefinition(match) : null;
+			},
 			refresh: (_args, ctx) => refresh(ctx.abortSignal),
 		};
 	});
@@ -109,6 +132,12 @@ export default defineFacet((host, facet) => {
 		},
 	});
 	facet.contribute(ModelDefinitions, [
-		{ kind: ClaudeCode.name, definition: async (_thing, id) => MODELS.find((m) => m.id === id) },
+		{
+			kind: ClaudeCode.name,
+			definition: async (_thing, model, ctx) => {
+				const catalog = await ctx.get(Catalog, {});
+				return ((await catalog.definition({ model }, ctx)) ?? undefined) as JsonValue | undefined;
+			},
+		},
 	]);
 });

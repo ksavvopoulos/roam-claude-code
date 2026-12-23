@@ -17,7 +17,16 @@ pi-roam plugin check .
 pi-roam plugin install "$PWD" --yes
 ```
 
-Open your project's **Settings → + New → Model provider → Claude Code Subscription** and choose **Make**. Pick a Claude Code model in a new session. **Refresh models** checks the local login again. `default`, `sonnet`, `opus` and `haiku` are CLI aliases, not an account-specific catalog; availability and actual model versions depend on your plan. The advertised context and output limits are conservative defaults.
+Open your project's **Settings → + New → Model provider → Claude Code Subscription** and choose **Make**. Pick a Claude Code model in a new session. If the provider already exists, use **Refresh models** in its settings. No need to recreate it.
+
+## Model selection
+
+On catalog startup and **Refresh models**, the server checks the local login and asks the CLI for its selectable models with a single `initialize` control request. No prompt is sent. The catalog is shared across this server's Claude Code providers.
+
+- **Opus 5.5** (example): selects the exact `claude-opus-5-5` ID, not the `opus` alias. Versions are listed only while advertised; if the CLI retires a pin, select another model.
+- **Opus 5.5 (auto)**: existing `opus` sessions keep following the CLI alias. The version shown is its resolution at the last refresh. Likewise for Sonnet and Haiku. **Default** follows the CLI recommendation.
+- **1M**: advertised only when the CLI indicates extended context. Otherwise Roam uses a conservative 200K window. Output is capped at 32K by default. Discovery does not guarantee availability, billing or actual limits.
+- If discovery fails after successful login, settings show a warning and keep the last in-memory list or the four original aliases. A failed login clears the list.
 
 The executable is `~/.local/bin/claude` or `claude` on the server's PATH. An optional absolute `ROAM_CLAUDE_BIN` in the server environment takes precedence. The plugin honors `CLAUDE_CONFIG_DIR`. The child receives a small allowlist of environment variables, not the server's API keys or auth-token and endpoint overrides. It runs in a temporary directory, not in your project. Only Roam should access project files or run commands. As with any CLI invocation, secure the CLI installation and user configuration.
 
@@ -44,4 +53,4 @@ The development links point to the installed release. Do not run `npm install` o
 
 ## Attribution
 
-`transport/transcript.ts`, `transport/stream.ts`, `transport/native-types.ts` and `transport/inert-mcp.mjs` are adapted from [pi-claude-code](https://github.com/earendil-works/pi-claude-code/tree/53f46bb5f05ac97c01f077b5bc7b6bb765ce415f), © 2026 Armin Ronacher, MIT (see `transport/LICENSE`). This plugin uses CLI output directly rather than forwarding authenticated HTTP requests through a relay.
+`transport/discovery.ts`, `transport/transcript.ts`, `transport/stream.ts`, `transport/native-types.ts` and `transport/inert-mcp.mjs` are adapted from [pi-claude-code](https://github.com/earendil-works/pi-claude-code/tree/53f46bb5f05ac97c01f077b5bc7b6bb765ce415f), © 2026 Armin Ronacher, MIT (see `transport/LICENSE`). This plugin uses CLI output directly rather than forwarding authenticated HTTP requests through a relay.

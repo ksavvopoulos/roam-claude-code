@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AssistantMessage, Message, Tool } from "@earendil-works/pi-roam/v1/worker";
-import { MODELS } from "../models.ts";
+import { FALLBACK_MODELS } from "../models.ts";
 import {
 	makeReplayDiagnostic,
 	normalizeInputSchema,
@@ -10,7 +10,7 @@ import {
 	prepareTools,
 } from "../transport/transcript.ts";
 
-const model = MODELS[0]!;
+const model = FALLBACK_MODELS[0]!;
 const usage = {
 	input: 1,
 	output: 1,

@@ -6,7 +6,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { MODELS } from "../models.ts";
+import { isModelRoute } from "../models.ts";
 import { checkLogin } from "./login.ts";
 import type { AnthropicStreamEvent, NativeFrame, NativeMessage, NativeOutputEvent } from "./native-types.ts";
 import type { ToolManifestEntry } from "./transcript.ts";
@@ -110,7 +110,7 @@ async function readTurn(input: Request, lines: AsyncIterator<string>, send: (fra
 }
 
 export async function runClaudeRequest(input: Request) {
-	if (!MODELS.some((model) => model.id === input.model)) throw new Error("Unknown Claude Code model.");
+	if (!isModelRoute(input.model)) throw new Error("Unknown Claude Code model.");
 	const { bin, env } = await checkLogin(input.signal);
 	const dir = await mkdtemp(join(tmpdir(), "roam-claude-"));
 	try {
@@ -149,7 +149,7 @@ export async function runClaudeRequest(input: Request) {
 				JSON.stringify({ mcpServers }),
 				"--system-prompt-file",
 				prompt,
-				...(input.effort && input.model !== "haiku" ? ["--effort", input.effort] : []),
+				...(input.effort ? ["--effort", input.effort] : []),
 			],
 			{
 				cwd: dir,

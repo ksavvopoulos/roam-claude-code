@@ -9,11 +9,11 @@ import {
 	withAbortSignal,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
+import type { ModelId } from "@earendil-works/pi-roam/v1/providers";
 import { makeThing, makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
 import { AgentConversation, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { owner, Place, person, ROOT_CONVERSATION, TEST_PLACES, testServer } from "@earendil-works/pi-roam/v1/testing";
 import { ClaudeCode } from "../contract.ts";
-import { MODELS } from "../models.ts";
 
 // Node's test runner isolates this file and the real session worker inherits this override.
 process.env.ROAM_CLAUDE_BIN = fileURLToPath(new URL("./fake-claude.mjs", import.meta.url));
@@ -48,7 +48,11 @@ test("isolated Roam server: make provider, run a session and execute a tool in R
 				workspace,
 				name: "Test",
 				by,
-				input: { model: { provider: thing, model: MODELS[0]!.id, thinking: "off" }, shared: false, location: null },
+				input: {
+					model: { provider: thing, model: "claude-opus-5-5" as ModelId, thinking: "off" },
+					shared: false,
+					location: null,
+				},
 			},
 			ctx,
 		);

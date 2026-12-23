@@ -4,7 +4,7 @@ import { createProvider } from "@earendil-works/pi-roam/v1/worker";
 import { thingHarness } from "@earendil-works/pi-roam/v1/worker/harness";
 import { ModelProviderCode } from "@earendil-works/pi-roam/v1/worker/providers";
 import { ClaudeCode } from "./contract.ts";
-import { MODELS, NAME, PROVIDER } from "./models.ts";
+import { API, NAME, PROVIDER } from "./models.ts";
 import { claudePlugin } from "./plugin.ts";
 import { claudeStream } from "./transport/stream.ts";
 
@@ -24,9 +24,10 @@ export default defineFacet((host, facet) => {
 					return createProvider({
 						id: PROVIDER,
 						name: NAME,
-						models: MODELS,
+						// Roam supplies the current server definition with every request.
+						models: [],
 						auth: {},
-						api: { stream, streamSimple: stream },
+						api: { [API]: { stream, streamSimple: stream } },
 					});
 				},
 			},

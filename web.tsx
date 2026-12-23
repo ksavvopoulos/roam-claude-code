@@ -20,6 +20,7 @@ const messages = claudePlugin.messages({
 		title: "Claude Code Subscription",
 		login: "Run claude auth login on the Pi server with Claude Pro, Max or Team. No API key is needed.",
 		connected: "Last check: signed in through Claude Code · Cache warming off",
+		unavailable: "Model discovery failed. Showing previous models or CLI aliases. Try Refresh models.",
 		limits:
 			"For a single-user Pi only. Claude usage limits and possible extra charges apply. Disable usage credits in Claude if you only want plan usage.",
 	},
@@ -27,6 +28,8 @@ const messages = claudePlugin.messages({
 		title: "Claude Code-Abonnement",
 		login: "Auf dem Pi-Server claude auth login mit Claude Pro, Max oder Team ausführen. Kein API-Schlüssel erforderlich.",
 		connected: "Letzte Prüfung: über Claude Code angemeldet · Cache-Aktualisierung aus",
+		unavailable:
+			"Modellabfrage fehlgeschlagen. Bisherige Modelle oder CLI-Aliase werden angezeigt. Bitte Modelle aktualisieren.",
 		limits:
 			"Nur für eine Person. Es gelten die Nutzungslimits von Claude. Um zusätzliche Gebühren zu vermeiden, Nutzungsguthaben in Claude deaktivieren.",
 	},
@@ -53,6 +56,7 @@ function Settings({ held, readOnly }: ThingSettingsProps<typeof ClaudeCode, type
 	return (
 		<Stack gap="small">
 			<Text>{t(info.status === "signedIn" ? "connected" : "login")}</Text>
+			{info.status === "signedIn" && modelsRefreshedAt.kind === "never" && <Text>{t("unavailable")}</Text>}
 			<RowList>
 				<ModelsRow models={models.rows} providerName={info.providerName} />
 				<ModelsRefreshedRow

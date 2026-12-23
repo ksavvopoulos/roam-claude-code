@@ -17,10 +17,27 @@ if (args[0] === "auth") {
 	process.exit(0);
 }
 assert.equal(opt("--tools"), "");
-assert.equal(opt("--max-turns"), "1");
 assert.equal(opt("--permission-mode"), "dontAsk");
 assert.ok(args.includes("--strict-mcp-config"));
 assert.ok(args.includes("--no-session-persistence"));
+if (!args.includes("--system-prompt-file")) {
+	assert.deepEqual(JSON.parse(opt("--mcp-config")), { mcpServers: {} });
+	const frames = await Array.fromAsync(createInterface({ input: process.stdin }));
+	assert.equal(frames.length, 1);
+	const init = JSON.parse(frames[0]);
+	assert.equal(init.type, "control_request");
+	assert.deepEqual(init.request, { subtype: "initialize" });
+	const models = [
+		{ value: "default", resolvedModel: "claude-opus-5-5" },
+		{ value: "opus", resolvedModel: "claude-opus-5-5" },
+	];
+	send({
+		type: "control_response",
+		response: { request_id: init.request_id, subtype: "success", response: { models } },
+	});
+	process.exit(0);
+}
+assert.equal(opt("--max-turns"), "1");
 readFileSync(opt("--system-prompt-file"));
 const { pi } = JSON.parse(opt("--mcp-config")).mcpServers;
 const usage = { input_tokens: 10, output_tokens: 3 };
@@ -47,6 +64,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 	}
 	const tool = user.includes("simulate-tool");
 	const replay = frame.message.content.some((b) => b.type === "tool_result");
+	if (tool || replay) assert.equal(opt("--model"), "claude-opus-5-5");
 	if (tool) {
 		const rpc = (id, method) => `${JSON.stringify({ jsonrpc: "2.0", id, method })}\n`;
 		const [list, call] = execFileSync(pi.command, pi.args, {

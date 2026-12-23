@@ -374,7 +374,7 @@ export function claudeStream(inventory: string, lifetime: AbortSignal) {
 					inventory,
 					signal,
 					manifest: preparedTools.manifest,
-					effort: options?.reasoning === "minimal" ? "low" : options?.reasoning,
+					effort: !model.reasoning ? undefined : options?.reasoning === "minimal" ? "low" : options?.reasoning,
 					maxTokens: options?.maxTokens,
 					onEvent: (event) => translator.event(event),
 				});
