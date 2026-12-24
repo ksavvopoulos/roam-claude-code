@@ -7,6 +7,7 @@ import {
 	normalizeInputSchema,
 	prepareFrames,
 	prepareMessages,
+	prepareNativeTranscript,
 	prepareTools,
 } from "../transport/transcript.ts";
 
@@ -81,4 +82,42 @@ test("repairs dangling calls and excludes interrupted assistant turns", () => {
 		["user", "assistant", "toolResult", "user"],
 	);
 	assert.ok(result[2]?.role === "toolResult" && result[2].isError);
+});
+
+test("keeps later tool changes in place for the native form", () => {
+	const tool = (name: string) => ({ name, description: name, parameters: { type: "object" } }) as Tool;
+	const system = (fields: object): Message => ({ role: "system", content: "", timestamp: 0, ...fields }) as Message;
+	const messages: Message[] = [
+		system({ content: "prompt", toolsAdded: [tool("bash")] }),
+		user,
+		assistant,
+		system({ toolsAdded: [tool("probe")] }),
+		user,
+		assistant,
+		system({ toolsRemoved: [{ name: "bash" }] }),
+		user,
+	];
+	const plan = prepareNativeTranscript(messages);
+	assert.ok(plan);
+	assert.deepEqual(
+		plan.requestTools.map((entry) => [entry.name, entry.defer_loading === true, !!entry.cache_control]),
+		[
+			["mcp__pi__bash", false, true],
+			["__pi_deferred_placeholder__", true, false],
+			["mcp__pi__probe", true, false],
+		],
+	);
+	assert.deepEqual(plan.systemInjections, [
+		{
+			beforeAssistant: 1,
+			content: [{ type: "tool_addition", tool: { type: "tool_reference", name: "mcp__pi__probe" } }],
+		},
+		{
+			beforeAssistant: null,
+			content: [{ type: "tool_removal", tool: { type: "tool_reference", name: "mcp__pi__bash" } }],
+		},
+	]);
+	assert.equal(prepareNativeTranscript([user, assistant, user]), undefined);
+	const redefined = [...messages, system({ toolsAdded: [{ ...tool("probe"), description: "changed" }] }), user];
+	assert.equal(prepareNativeTranscript(redefined), undefined);
 });

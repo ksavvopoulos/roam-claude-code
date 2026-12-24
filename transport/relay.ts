@@ -161,17 +161,19 @@ export class TurnRelay {
 	private readonly active = new Set<Promise<void>>();
 	private cancelled = false;
 	private readonly transformRequest: (body: Buffer) => Buffer;
+	private readonly betas: readonly string[];
 	private readonly timeoutMs: number;
 
 	constructor(
 		upstream: string,
 		transformRequest: (body: Buffer) => Buffer,
 		onEvent: (event: AnthropicStreamEvent) => void,
-		timeoutMs = 300_000,
+		options: { betas?: readonly string[]; timeoutMs?: number } = {},
 	) {
 		this.upstream = validUpstream(upstream);
 		this.transformRequest = transformRequest;
-		this.timeoutMs = timeoutMs;
+		this.betas = options.betas ?? [];
+		this.timeoutMs = options.timeoutMs ?? 300_000;
 		this.capture = new AnthropicCapture(onEvent);
 		this.server = http.createServer((request, response) => {
 			const operation = this.handle(request, response).finally(() => this.active.delete(operation));
@@ -279,7 +281,12 @@ export class TurnRelay {
 				port: this.upstream.port || undefined,
 				method: "POST",
 				path: `${pathPrefix}/v1/messages${requestUrl.search}`,
-				headers: { ...headers, "accept-encoding": "identity", "content-length": body.length },
+				headers: {
+					...headers,
+					...withBetas(headers["anthropic-beta"], this.betas),
+					"accept-encoding": "identity",
+					"content-length": body.length,
+				},
 				timeout: this.timeoutMs,
 			});
 			upstreamRequest = outgoing;
@@ -324,6 +331,16 @@ export class TurnRelay {
 			upstreamRequest?.destroy();
 		}
 	}
+}
+
+/** Add the request's betas to Claude Code's own, without duplicates. */
+function withBetas(existing: http.OutgoingHttpHeader | undefined, betas: readonly string[]): http.OutgoingHttpHeaders {
+	if (betas.length === 0) return {};
+	const current = (Array.isArray(existing) ? existing.join(",") : String(existing ?? ""))
+		.split(",")
+		.map((value) => value.trim())
+		.filter(Boolean);
+	return { "anthropic-beta": [...new Set([...current, ...betas])].join(",") };
 }
 
 function errorCode(error: Error): string {

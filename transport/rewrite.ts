@@ -12,10 +12,14 @@
 //   - drops repeated system messages and keeps only the newest date reminder at
 //     the end; and
 //   - places the conversation cache breakpoints on the previous and newest
-//     queries.
+//     queries; and
+//   - for models with native mid-conversation tool changes, declares Roam's
+//     tools in their stable native form and injects later system prompt and
+//     tool changes before the assistant messages that followed them.
 //
 // Adapted from pi-claude-code (see LICENSE).
 import type { NativeFrame } from "./native-types.ts";
+import type { NativeSystemInjection, NativeTranscriptPlan } from "./transcript.ts";
 
 interface RequestMessage {
 	role?: string;
@@ -280,12 +284,43 @@ function withReplayBreakpoints(messages: readonly RequestMessage[]): RequestMess
 	});
 }
 
+function withSystemInjections(
+	messages: readonly RequestMessage[],
+	injections: readonly NativeSystemInjection[],
+): RequestMessage[] {
+	const system = (injection: NativeSystemInjection): RequestMessage => ({
+		role: "system",
+		content: structuredClone(injection.content),
+	});
+	const assistants = messages.filter((message) => message.role === "assistant").length;
+	if (injections.some((item) => item.beforeAssistant !== null && item.beforeAssistant >= assistants)) {
+		throw new Error("Claude Code request lost an assistant boundary needed by system history.");
+	}
+	const before = (ordinal: number) =>
+		injections.filter((item) => item.beforeAssistant === ordinal).map(system);
+	const placed = messages.flatMap((message, index) => {
+		if (message.role !== "assistant") return [message];
+		const ordinal = messages.slice(0, index).filter((item) => item.role === "assistant").length;
+		return [...before(ordinal), message];
+	});
+	return [...placed, ...injections.filter((item) => item.beforeAssistant === null).map(system)];
+}
+
+/** One system-prompt breakpoint: the tools carry the other one in native mode. */
+function withLeadingSystemBreakpoint(system: unknown): unknown {
+	if (!Array.isArray(system) || system.length === 0) return system;
+	const blocks = withoutBlockMarkers(system) as unknown[];
+	const last = blocks.at(-1);
+	return isBlock(last) ? [...blocks.slice(0, -1), { ...last, cache_control: { ...BREAKPOINT } }] : blocks;
+}
+
 export function rewriteRequest(
 	body: Buffer,
 	frames: readonly NativeFrame[],
 	initialSystemMessages: readonly unknown[] | undefined,
+	native?: NativeTranscriptPlan,
 ): Buffer {
-	const payload = JSON.parse(body.toString("utf8")) as { messages?: RequestMessage[] };
+	const payload = JSON.parse(body.toString("utf8")) as { messages?: RequestMessage[]; system?: unknown };
 	const messages = payload.messages;
 	if (!Array.isArray(messages) || messages[0]?.role !== "user") {
 		throw new Error("Claude Code request is missing its initial user message.");
@@ -299,6 +334,15 @@ export function rewriteRequest(
 			]
 		: canonical;
 	const stable = withDateReminderAtEnd(withoutRepeatedSystemMessages(pinned));
-	const rewritten = initialSystemMessages?.length ? withReplayBreakpoints(stable) : stable;
-	return Buffer.from(JSON.stringify({ ...payload, messages: rewritten }));
+	const injected = native ? withSystemInjections(stable, native.systemInjections) : stable;
+	const rewritten = initialSystemMessages?.length || native ? withReplayBreakpoints(injected) : injected;
+	return Buffer.from(
+		JSON.stringify({
+			...payload,
+			messages: rewritten,
+			...(native
+				? { tools: structuredClone(native.requestTools), system: withLeadingSystemBreakpoint(payload.system) }
+				: {}),
+		}),
+	);
 }

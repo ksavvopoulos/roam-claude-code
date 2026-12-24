@@ -70,3 +70,26 @@ for (const source of ["request", "plugin"]) {
 		assert.equal((await stream.result()).stopReason, "aborted");
 	});
 }
+
+test("falls back to collapsed tool changes when the model refuses the native form", async () => {
+	const tool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } });
+	const answer = await generate("first").result();
+	const seen = upstream.requests.length;
+	const context = normalizeContext({
+		messages: [
+			{ role: "system", content: "prompt", toolsAdded: [tool("bash")], timestamp: 0 },
+			{ role: "user", content: "first", timestamp: 1 },
+			answer,
+			{ role: "system", content: "", toolsAdded: [tool("probe")], timestamp: 2 },
+			{ role: "user", content: "reject-native", timestamp: 3 },
+		],
+	});
+	const result = await claudeStream(inventory, new AbortController().signal)(FALLBACK_MODELS[0]!, context, {
+		timeoutMs: 5000,
+	}).result();
+	assert.equal(result.stopReason, "stop", result.errorMessage);
+	const [refused, collapsed] = upstream.requests.slice(seen) as { tools?: { name: string }[] }[];
+	assert.ok(JSON.stringify(refused).includes("tool_addition"));
+	assert.ok(refused?.tools?.some((entry) => entry.name === "mcp__pi__probe"));
+	assert.ok(collapsed && !JSON.stringify(collapsed).includes("tool_addition"));
+});

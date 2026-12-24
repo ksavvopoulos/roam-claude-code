@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { NativeFrame } from "../transport/native-types.ts";
+import type { NativeTranscriptPlan } from "../transport/transcript.ts";
 import { deriveInitialSystemMessages, rewriteRequest, withoutCacheControl } from "../transport/rewrite.ts";
 
 // Shapes recorded from Claude Code 2.1: an account reminder in the queried
@@ -97,4 +98,32 @@ test("a request that no longer matches Roam's history fails instead of guessing"
 	assert.throws(() => rewriteRequest(wire(frames.slice(0, 1)), frames, undefined), /user messages/);
 	const other = [user("Run it."), assistant("t1"), result("t9", "output")];
 	assert.throws(() => rewriteRequest(wire(other), frames, undefined), /lost a tool_result/);
+});
+
+test("native tool changes keep the earlier request as a prefix", () => {
+	const tools = [
+		{ name: "mcp__pi__bash", input_schema: { type: "object" }, cache_control: marker },
+		{ name: "__pi_deferred_placeholder__", input_schema: { type: "object" }, defer_loading: true },
+	];
+	const addition = [{ type: "tool_addition", tool: { type: "tool_reference", name: "mcp__pi__probe" } }];
+	const first = [user("Run it.")];
+	const second = [...first, assistant("t1"), result("t1", "output one")];
+	const third = [...second, assistant("t2"), result("t2", "output two")];
+	const snapshot = deriveInitialSystemMessages(wire(first));
+	// The tool arrived after the first result: at the tail, then before the assistant that followed it.
+	const before: NativeTranscriptPlan = { requestTools: tools, systemInjections: [{ beforeAssistant: null, content: addition }] };
+	const later = [...tools, { name: "mcp__pi__probe", input_schema: { type: "object" }, defer_loading: true }];
+	const after: NativeTranscriptPlan = { requestTools: later, systemInjections: [{ beforeAssistant: 1, content: addition }] };
+	const one = rewriteRequest(wire(second), second, snapshot, before);
+	const two = rewriteRequest(wire(third), third, snapshot, after);
+	assert.deepEqual(stripped(two).slice(0, stripped(one).length), stripped(one));
+	const payload = JSON.parse(two.toString());
+	assert.deepEqual(payload.tools, later);
+	const all = JSON.stringify(payload).match(/cache_control/g)?.length ?? 0;
+	assert.ok(all <= 4, `${all} breakpoints`);
+	assert.equal(JSON.stringify(payload.system).match(/cache_control/g)?.length, 1);
+	assert.throws(
+		() => rewriteRequest(wire(second), second, snapshot, { ...before, systemInjections: [{ beforeAssistant: 5, content: addition }] }),
+		/assistant boundary/,
+	);
 });

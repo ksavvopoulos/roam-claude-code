@@ -7,6 +7,8 @@ import {
 	createAssistantMessageEventStream,
 	getCurrentSystemPrompt,
 	getCurrentTools,
+	getInitialSystemMessage,
+	getSystemMessageText,
 	type Model,
 	type SimpleStreamOptions,
 	type StopReason,
@@ -14,16 +16,23 @@ import {
 	type ToolCall,
 	type TranscriptContext,
 } from "@earendil-works/pi-roam/v1/worker";
-import { runClaudeRequest } from "./claude-cli.ts";
+import { NativeToolChangesRejected, runClaudeRequest } from "./claude-cli.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
 import {
 	getInitialSystemMessages,
 	makeReplayDiagnostic,
 	prepareFrames,
 	prepareMessages,
+	prepareNativeTranscript,
 	prepareTools,
+	type NativeTranscriptPlan,
 	TOOL_PREFIX,
 } from "./transcript.ts";
+
+// Models that refused native mid-conversation tool changes. Owned by this
+// worker and only ever added to: the next generation uses the collapsed form
+// at once instead of paying for another refused request.
+const nativeRejected = new Set<string>();
 
 interface IndexedText {
 	type: "text";
@@ -365,30 +374,44 @@ export function claudeStream(inventory: string, lifetime: AbortSignal) {
 		void (async () => {
 			try {
 				const context = { ...sourceContext, messages: prepareMessages(sourceContext.messages, model) };
-				const transcript = collapseSystemMessages(context);
-				const systemPrompt = getCurrentSystemPrompt(transcript.messages);
-				const frames = prepareFrames(transcript.messages);
-				const initialSystemMessages = getInitialSystemMessages(transcript.messages);
-				const preparedTools = prepareTools(getCurrentTools(transcript.messages));
+				const native = nativeRejected.has(model.id) ? undefined : prepareNativeTranscript(context.messages);
 				const signal = AbortSignal.any([
 					lifetime,
 					...(options?.signal ? [options.signal] : []),
 					AbortSignal.timeout(options?.timeoutMs || 300_000),
 				]);
-				const translator = new EventTranslator(model, output, stream, preparedTools.piNames);
+				// Both forms offer the current tools, so tool names map back the same way.
+				const piNames = prepareTools(getCurrentTools(context.messages)).piNames;
+				const translator = new EventTranslator(model, output, stream, piNames);
+				// Native: the system prompt and tools of the first request stay fixed and
+				// later changes are injected in place. Collapsed: the current ones lead.
+				const request = (plan: NativeTranscriptPlan | undefined) => {
+					const transcript = plan ? context : collapseSystemMessages(context);
+					const initial = plan ? getInitialSystemMessage(transcript.messages) : undefined;
+					return runClaudeRequest({
+						model: model.id,
+						frames: prepareFrames(transcript.messages),
+						systemPrompt: plan
+							? initial
+								? getSystemMessageText(initial)
+								: ""
+							: getCurrentSystemPrompt(transcript.messages),
+						inventory,
+						signal,
+						manifest: prepareTools(getCurrentTools(transcript.messages)).manifest,
+						initialSystemMessages: getInitialSystemMessages(transcript.messages),
+						native: plan,
+						effort: !model.reasoning ? undefined : options?.reasoning === "minimal" ? "low" : options?.reasoning,
+						maxTokens: options?.maxTokens,
+						onEvent: (event) => translator.event(event),
+					});
+				};
 
 				stream.push({ type: "start", partial: output });
-				const response = await runClaudeRequest({
-					model: model.id,
-					frames,
-					systemPrompt,
-					inventory,
-					signal,
-					manifest: preparedTools.manifest,
-					initialSystemMessages,
-					effort: !model.reasoning ? undefined : options?.reasoning === "minimal" ? "low" : options?.reasoning,
-					maxTokens: options?.maxTokens,
-					onEvent: (event) => translator.event(event),
+				const response = await request(native).catch((error: unknown) => {
+					if (!(native && error instanceof NativeToolChangesRejected)) throw error;
+					nativeRejected.add(model.id);
+					return request(undefined);
 				});
 				translator.finish(response.message, response.usage, response.initialSystemMessages);
 				output.providerThinkingLevel = options?.reasoning;

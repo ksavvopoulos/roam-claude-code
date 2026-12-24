@@ -1,19 +1,45 @@
 import { createHash } from "node:crypto";
-import type {
-	Api,
-	AssistantMessage,
-	AssistantMessageDiagnostic,
-	ImageContent,
-	Message,
-	Model,
-	TextContent,
-	Tool,
-	ToolResultMessage,
+import {
+	type Api,
+	type AssistantMessage,
+	type AssistantMessageDiagnostic,
+	getDeclaredTools,
+	getInitialSystemMessage,
+	hasToolRedefinitions,
+	type ImageContent,
+	type Message,
+	type Model,
+	renderSystemMessageUpdate,
+	type SystemMessage,
+	type TextContent,
+	type Tool,
+	type ToolResultMessage,
 } from "@earendil-works/pi-roam/v1/worker";
 import type { NativeContentBlock, NativeFrame, NativeMessage } from "./native-types.ts";
 
 export const TOOL_PREFIX = "mcp__pi__";
 export const NATIVE_REPLAY_DIAGNOSTIC = "claude-code.native-assistant.v1";
+export const NATIVE_TOOL_CHANGES_BETA = "mid-conversation-tool-changes-2026-07-01";
+
+// Keeps the deferred-tool prompt scaffolding stable from the first request on.
+const DEFERRED_TOOL_PLACEHOLDER = {
+	name: "__pi_deferred_placeholder__",
+	description: "Reserved placeholder. Never available. Never call this.",
+	input_schema: { type: "object", properties: {}, required: [] },
+	defer_loading: true,
+};
+
+export interface NativeSystemInjection {
+	/** Insert immediately before this zero-based assistant message, or at the request tail. */
+	beforeAssistant: number | null;
+	content: Record<string, unknown>[];
+}
+
+/** Anthropic's cache-preserving form of a transcript's later system and tool changes. */
+export interface NativeTranscriptPlan {
+	requestTools: Record<string, unknown>[];
+	systemInjections: NativeSystemInjection[];
+}
 
 interface ReplayCarrier {
 	version: 1;
@@ -341,6 +367,8 @@ export interface ToolManifestEntry {
 
 export function prepareTools(tools: Tool[]): {
 	manifest: ToolManifestEntry[];
+	/** Anthropic tool definitions, as Claude Code declares the inert inventory. */
+	nativeTools: Record<string, unknown>[];
 	/** Claude Code wire name (without `TOOL_PREFIX`) to the Pi tool name. */
 	piNames: Map<string, string>;
 } {
@@ -354,7 +382,72 @@ export function prepareTools(tools: Tool[]): {
 		const schema = normalizeInputSchema(tool.parameters);
 		manifest.push({ name: wireName, description: tool.description, inputSchema: schema });
 	}
-	return { manifest, piNames };
+	const nativeTools = manifest.map((entry) => ({
+		name: `${TOOL_PREFIX}${entry.name}`,
+		description: entry.description,
+		input_schema: entry.inputSchema,
+	}));
+	return { manifest, nativeTools, piNames };
+}
+
+function nativeSystemBlocks(message: SystemMessage): Record<string, unknown>[] {
+	const text = renderSystemMessageUpdate(message);
+	const reference = (tool: { name: string }) => ({ type: "tool_reference", name: `${TOOL_PREFIX}${wireToolName(tool.name)}` });
+	return [
+		...(text ? [{ type: "text", text: sanitizeSurrogates(text) }] : []),
+		...(message.toolsRemoved ?? []).map((tool) => ({ type: "tool_removal", tool: reference(tool) })),
+		...(message.toolsAdded ?? []).map((tool) => ({ type: "tool_addition", tool: reference(tool) })),
+	];
+}
+
+/**
+ * Keep later system prompt and tool changes where they happened instead of
+ * collapsing them into the first request's prefix. The request declares the
+ * initial tools with a cache breakpoint, then a deferred placeholder and every
+ * later tool as deferred; each change becomes a system message before the
+ * assistant message that followed it. Undefined when the transcript cannot use
+ * this form, for example when a tool was redefined under the same name.
+ */
+export function prepareNativeTranscript(messages: Message[]): NativeTranscriptPlan | undefined {
+	const initialTools = getInitialSystemMessage(messages)?.toolsAdded ?? [];
+	if (initialTools.length === 0 || hasToolRedefinitions(messages)) return undefined;
+
+	const declared = getDeclaredTools(messages);
+	const { nativeTools } = prepareTools(declared);
+	// Keyed by Pi name: tool changes and replayed calls carry Pi names; the wire name may be an alias.
+	const nativeByName = new Map(declared.map((tool, index) => [tool.name, nativeTools[index]!]));
+	const initialNames = new Set(initialTools.map((tool) => tool.name));
+	const initialNative = initialTools.map((tool, index) => ({
+		...structuredClone(nativeByName.get(tool.name)!),
+		...(index === initialTools.length - 1 ? { cache_control: { type: "ephemeral", ttl: "1h" } } : {}),
+	}));
+	const laterNative = declared
+		.filter((tool) => !initialNames.has(tool.name))
+		.map((tool) => ({ ...structuredClone(nativeByName.get(tool.name)!), defer_loading: true }));
+
+	// Pending changes attach to the next assistant message that has replayable content.
+	const { injections, pending } = messages.slice(1).reduce<{
+		injections: NativeSystemInjection[];
+		pending: Record<string, unknown>[][];
+		assistants: number;
+	}>(
+		(state, message) => {
+			if (message.role === "system") {
+				const blocks = nativeSystemBlocks(message);
+				return blocks.length ? { ...state, pending: [...state.pending, blocks] } : state;
+			}
+			if (message.role === "assistant" && assistantContent(message).length > 0) {
+				const flushed = state.pending.map((content) => ({ beforeAssistant: state.assistants, content }));
+				return { injections: [...state.injections, ...flushed], pending: [], assistants: state.assistants + 1 };
+			}
+			return state;
+		},
+		{ injections: [], pending: [], assistants: 0 },
+	);
+	return {
+		requestTools: [...initialNative, structuredClone(DEFERRED_TOOL_PLACEHOLDER), ...laterNative],
+		systemInjections: [...injections, ...pending.map((content) => ({ beforeAssistant: null, content }))],
+	};
 }
 
 export function makeReplayDiagnostic(

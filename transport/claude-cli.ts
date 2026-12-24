@@ -13,7 +13,7 @@ import { checkLogin } from "./login.ts";
 import type { AnthropicStreamEvent, NativeFrame, NativeOutputEvent, NativeResult } from "./native-types.ts";
 import { ANTHROPIC_UPSTREAM, TurnRelay } from "./relay.ts";
 import { deriveInitialSystemMessages, rewriteRequest } from "./rewrite.ts";
-import type { ToolManifestEntry } from "./transcript.ts";
+import { NATIVE_TOOL_CHANGES_BETA, type NativeTranscriptPlan, type ToolManifestEntry } from "./transcript.ts";
 
 interface Request {
 	model: string;
@@ -24,6 +24,8 @@ interface Request {
 	signal: AbortSignal;
 	/** Claude Code's environment messages from this conversation's first request, if known. */
 	initialSystemMessages?: readonly unknown[];
+	/** Native mid-conversation system and tool changes, for models that accept them. */
+	native?: NativeTranscriptPlan;
 	effort?: string;
 	maxTokens?: number;
 	onEvent: (event: AnthropicStreamEvent) => void;
@@ -39,6 +41,11 @@ const WORKDIR = join(homedir(), ".cache", "roam-claude-code", "cwd");
 // stray setting on a server cannot send credentials to a local port.
 const upstream = () =>
 	(process.env.NODE_TEST_CONTEXT ? process.env.ROAM_CLAUDE_UPSTREAM : undefined) ?? ANTHROPIC_UPSTREAM;
+
+/** Anthropic refused the native tool-change form; nothing was generated or charged. */
+export class NativeToolChangesRejected extends Error {}
+
+const NATIVE_REJECTION = /tool_addition|tool_removal|tool_reference|defer_loading|mid-conversation|anthropic-beta|beta/i;
 
 const billingError = () =>
 	new Error("Claude Code billing: usage credits reported or required. Check Claude usage before continuing.");
@@ -117,8 +124,9 @@ export async function runClaudeRequest(input: Request) {
 	const { bin, env } = await checkLogin(input.signal);
 	const relay = new TurnRelay(
 		upstream(),
-		(body) => rewriteRequest(body, input.frames, input.initialSystemMessages),
+		(body) => rewriteRequest(body, input.frames, input.initialSystemMessages, input.native),
 		input.onEvent,
+		{ betas: input.native ? [NATIVE_TOOL_CHANGES_BETA] : [] },
 	);
 	const dir = await mkdtemp(join(tmpdir(), "roam-claude-"));
 	try {
@@ -200,6 +208,9 @@ export async function runClaudeRequest(input: Request) {
 			input.signal.throwIfAborted();
 			if (!relay.used) throw new Error("Claude Code finished without a model request.");
 			const message = relay.capture.message;
+			if (input.native && relay.status === 400 && NATIVE_REJECTION.test(relay.errorText())) {
+				throw new NativeToolChangesRejected("Claude Code model does not accept native tool changes.");
+			}
 			if (relay.status !== 200 || !relay.capture.complete || !message) throw relayFailure(relay);
 
 			const tools = message.content.some((block) => block.type === "tool_use");

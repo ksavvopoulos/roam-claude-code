@@ -6,6 +6,9 @@ import { once } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
 
 export const LEAKED_REMINDER = "private-account-reminder";
+// Anthropic's reply for a model without mid-conversation tool changes.
+const NATIVE_REJECTION =
+	"tool_addition/tool_removal requires a model that supports mid-conversation system content; this model does not";
 
 interface Recorded {
 	messages: { role: string; content: unknown }[];
@@ -67,6 +70,11 @@ export async function startUpstream() {
 		const body = Buffer.concat(chunks).toString();
 		const input = JSON.parse(body) as Recorded;
 		requests.push(input);
+		if (body.includes("reject-native") && body.includes("tool_addition")) {
+			res.writeHead(400, { "content-type": "application/json" });
+			res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: NATIVE_REJECTION } }));
+			return;
+		}
 		if (body.includes(LEAKED_REMINDER)) {
 			res.writeHead(400, { "content-type": "application/json" });
 			res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "reminder leaked" } }));
