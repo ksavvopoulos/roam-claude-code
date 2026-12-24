@@ -2,8 +2,8 @@
 // CLI session resumption: Roam's transcript is the only durable history.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { isModelRoute } from "../models.ts";
@@ -22,6 +22,12 @@ interface Request {
 	maxTokens?: number;
 	onEvent: (event: AnthropicStreamEvent) => void;
 }
+
+// Claude Code puts its working directory in an environment message right after
+// the first user message. A per-request temporary directory would change that
+// prefix every time and defeat prompt caching for the whole conversation, so
+// the CLI always runs in the same private, empty directory.
+const WORKDIR = join(homedir(), ".cache", "roam-claude-code", "cwd");
 
 const billingError = () =>
 	new Error("Claude Code billing: usage credits reported or required. Check Claude usage before continuing.");
@@ -114,6 +120,7 @@ export async function runClaudeRequest(input: Request) {
 	const { bin, env } = await checkLogin(input.signal);
 	const dir = await mkdtemp(join(tmpdir(), "roam-claude-"));
 	try {
+		await mkdir(WORKDIR, { recursive: true, mode: 0o700 });
 		const manifest = join(dir, "tools.json");
 		const prompt = join(dir, "system.md");
 		await writeFile(manifest, JSON.stringify(input.manifest), { mode: 0o600 });
@@ -152,7 +159,7 @@ export async function runClaudeRequest(input: Request) {
 				...(input.effort ? ["--effort", input.effort] : []),
 			],
 			{
-				cwd: dir,
+				cwd: WORKDIR,
 				stdio: ["pipe", "pipe", "ignore"],
 				detached: true,
 				env: { ...env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(input.maxTokens ?? 32_000) },

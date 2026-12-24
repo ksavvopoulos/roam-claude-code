@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const send = (frame) => console.log(JSON.stringify(frame));
@@ -39,6 +40,9 @@ if (!args.includes("--system-prompt-file")) {
 }
 assert.equal(opt("--max-turns"), "1");
 readFileSync(opt("--system-prompt-file"));
+// Claude Code puts its cwd early in the prompt: a per-request directory breaks prompt caching.
+assert.ok(process.cwd().endsWith(join("roam-claude-code", "cwd")));
+assert.notEqual(dirname(opt("--system-prompt-file")), process.cwd());
 const { pi } = JSON.parse(opt("--mcp-config")).mcpServers;
 const usage = { input_tokens: 10, output_tokens: 3 };
 const event = (event) => send({ type: "stream_event", event });
