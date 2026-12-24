@@ -14,9 +14,13 @@ import { makeThing, makeWorkspace, Things } from "@earendil-works/pi-roam/v1/ser
 import { AgentConversation, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { owner, Place, person, ROOT_CONVERSATION, TEST_PLACES, testServer } from "@earendil-works/pi-roam/v1/testing";
 import { ClaudeCode } from "../contract.ts";
+import { startUpstream } from "./upstream.ts";
 
 // Node's test runner isolates this file and the real session worker inherits this override.
 process.env.ROAM_CLAUDE_BIN = fileURLToPath(new URL("./fake-claude.mjs", import.meta.url));
+const upstream = await startUpstream();
+process.env.ROAM_CLAUDE_UPSTREAM = upstream.url;
+test.after(upstream.close);
 const root = fileURLToPath(new URL("../", import.meta.url));
 
 test("isolated Roam server: make provider, run a session and execute a tool in Roam", async (t) => {

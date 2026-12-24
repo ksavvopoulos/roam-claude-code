@@ -5,11 +5,15 @@ import { isRetryableAssistantError, normalizeContext } from "@earendil-works/pi-
 import { FALLBACK_MODELS } from "../models.ts";
 import { isSubscription } from "../transport/login.ts";
 import { claudeStream } from "../transport/stream.ts";
+import { startUpstream } from "./upstream.ts";
 
 process.env.ROAM_CLAUDE_BIN = fileURLToPath(new URL("./fake-claude.mjs", import.meta.url));
 process.env.ANTHROPIC_API_KEY = "must-not-inherit";
 process.env.CLAUDE_CODE_OAUTH_TOKEN = "must-not-inherit";
 process.env.ANTHROPIC_BASE_URL = "https://example.invalid";
+const upstream = await startUpstream();
+process.env.ROAM_CLAUDE_UPSTREAM = upstream.url;
+test.after(upstream.close);
 const inventory = fileURLToPath(new URL("../transport/inert-mcp.mjs", import.meta.url));
 const generate = (text: string, lifetime = new AbortController(), signal?: AbortSignal) =>
 	claudeStream(inventory, lifetime.signal)(

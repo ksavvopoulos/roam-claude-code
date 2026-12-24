@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// A deterministic stream-json peer. Never loads an SDK or contacts a provider.
+// A deterministic stream-json peer. Never loads an SDK or contacts a provider:
+// generations go through the plugin's relay to the loopback fixture in upstream.ts.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -11,7 +12,9 @@ const args = process.argv.slice(2);
 const opt = (key) => args[args.indexOf(key) + 1];
 assert.equal(process.env.ANTHROPIC_API_KEY, undefined);
 assert.equal(process.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
-assert.equal(process.env.ANTHROPIC_BASE_URL, undefined);
+// Only generations get an endpoint, and only the plugin's loopback relay.
+const relayed = /^http:\/\/127\.0\.0\.1:\d+\/turn\/[A-Za-z0-9_-]{43}$/.test(process.env.ANTHROPIC_BASE_URL ?? "");
+assert.equal(relayed || process.env.ANTHROPIC_BASE_URL === undefined, true);
 if (args[0] === "auth") {
 	assert.equal(args[1], "status");
 	send({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "team", apiProvider: "firstParty" });
@@ -22,6 +25,7 @@ assert.equal(opt("--permission-mode"), "dontAsk");
 assert.ok(args.includes("--strict-mcp-config"));
 assert.ok(args.includes("--no-session-persistence"));
 if (!args.includes("--system-prompt-file")) {
+	assert.equal(process.env.ANTHROPIC_BASE_URL, undefined);
 	assert.deepEqual(JSON.parse(opt("--mcp-config")), { mcpServers: {} });
 	const frames = await Array.fromAsync(createInterface({ input: process.stdin }));
 	assert.equal(frames.length, 1);
@@ -38,6 +42,7 @@ if (!args.includes("--system-prompt-file")) {
 	});
 	process.exit(0);
 }
+assert.ok(relayed);
 assert.equal(opt("--max-turns"), "1");
 readFileSync(opt("--system-prompt-file"));
 // Claude Code puts its cwd early in the prompt: a per-request directory breaks prompt caching.
@@ -46,18 +51,26 @@ assert.notEqual(dirname(opt("--system-prompt-file")), process.cwd());
 const { pi } = JSON.parse(opt("--mcp-config")).mcpServers;
 const usage = { input_tokens: 10, output_tokens: 3 };
 const event = (event) => send({ type: "stream_event", event });
+// Like Claude Code: an environment message after the first user message and an
+// account reminder in the queried message, which differs on every request.
+const reminder = "<system-reminder>private-account-reminder</system-reminder>";
+function withReminder(message) {
+	const [first, ...rest] = message.content;
+	if (first?.type === "tool_result" && typeof first.content === "string") {
+		return { ...message, content: [{ ...first, content: `${first.content}\n\n${reminder}` }, ...rest] };
+	}
+	return { ...message, content: [{ type: "text", text: reminder }, ...message.content] };
+}
+const history = [];
 for await (const line of createInterface({ input: process.stdin })) {
 	const frame = JSON.parse(line);
+	history.push({ role: frame.message.role, content: frame.message.content });
 	if (frame.type !== "user") continue;
 	if (frame.shouldQuery === false) {
 		send({ type: "result", num_turns: 0, subtype: "success" });
 		continue;
 	}
 	const user = JSON.stringify(frame.message.content);
-	if (user.includes("simulate-hang")) {
-		event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
-		continue;
-	}
 	if (user.includes("simulate-overage")) {
 		send({ type: "rate_limit_event", rate_limit_info: { isUsingOverage: true } });
 		continue;
@@ -81,28 +94,25 @@ for await (const line of createInterface({ input: process.stdin })) {
 		assert.ok(list.result.tools.some((t) => t.name === "codemode"));
 		assert.equal(call.result.isError, true);
 	}
-	const text = replay ? (user.includes("4477") ? "roam-result-ok" : "wrong-tool-result") : "offline-ready";
-	const block = tool
-		? { type: "tool_use", id: "call_1", name: "mcp__pi__codemode", input: { code: "console.log(121 * 37)" } }
-		: { type: "text", text };
-	const message = { role: "assistant", model: "fixture", id: "msg_1", usage };
-	const stop_reason = tool ? "tool_use" : "end_turn";
-	event({ type: "message_start", message: { ...message, content: [] } });
-	event({
-		type: "content_block_start",
-		index: 0,
-		content_block: tool ? { ...block, input: {} } : { type: "text", text: "" },
+	const messages = history.map((message, index) => (index === history.length - 1 ? withReminder(message) : message));
+	const body = {
+		model: opt("--model"),
+		system: [{ type: "text", text: "fixture system" }],
+		messages: [messages[0], { role: "system", content: "# Environment\nfixture" }, ...messages.slice(1)],
+		stream: true,
+	};
+	const response = await fetch(`${process.env.ANTHROPIC_BASE_URL}/v1/messages?beta=true`, {
+		method: "POST",
+		headers: { "content-type": "application/json", authorization: "Bearer fixture" },
+		body: JSON.stringify(body),
 	});
-	event({
-		type: "content_block_delta",
-		index: 0,
-		delta: tool
-			? { type: "input_json_delta", partial_json: JSON.stringify(block.input) }
-			: { type: "text_delta", text },
-	});
-	event({ type: "content_block_stop", index: 0 });
-	send({ type: "assistant", message: { ...message, content: [block], stop_reason } });
-	event({ type: "message_delta", delta: { stop_reason }, usage });
-	event({ type: "message_stop" });
+	if (!response.ok) {
+		await response.text();
+		send({ type: "result", is_error: true, subtype: "error_during_execution", usage });
+		continue;
+	}
+	// Echo the stream like Claude Code; the plugin reads the relay's copy.
+	const text = await response.text();
+	for (const data of text.split("\n").filter((row) => row.startsWith("data: "))) event(JSON.parse(data.slice(6)));
 	send({ type: "result", is_error: tool, subtype: tool ? "error_max_turns" : "success", usage });
 }

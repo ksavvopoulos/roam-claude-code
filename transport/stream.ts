@@ -16,7 +16,14 @@ import {
 } from "@earendil-works/pi-roam/v1/worker";
 import { runClaudeRequest } from "./claude-cli.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
-import { makeReplayDiagnostic, prepareFrames, prepareMessages, prepareTools, TOOL_PREFIX } from "./transcript.ts";
+import {
+	getInitialSystemMessages,
+	makeReplayDiagnostic,
+	prepareFrames,
+	prepareMessages,
+	prepareTools,
+	TOOL_PREFIX,
+} from "./transcript.ts";
 
 interface IndexedText {
 	type: "text";
@@ -201,7 +208,7 @@ class EventTranslator {
 		}
 	}
 
-	finish(message: NativeMessage, usage: NativeUsage): void {
+	finish(message: NativeMessage, usage: NativeUsage, initialSystemMessages?: readonly unknown[]): void {
 		const authoritative = nativeContent(message.content, this.piNames);
 		if (!this.sawContentEvent) {
 			this.emitComplete(authoritative);
@@ -217,7 +224,10 @@ class EventTranslator {
 		const mapped = mapStopReason(message.stop_reason);
 		this.output.stopReason = mapped.stopReason;
 		this.output.errorMessage = mapped.errorMessage;
-		this.output.diagnostics = [...(this.output.diagnostics ?? []), makeReplayDiagnostic(message, this.output)];
+		this.output.diagnostics = [
+			...(this.output.diagnostics ?? []),
+			makeReplayDiagnostic(message, this.output, initialSystemMessages),
+		];
 	}
 
 	private startBlock(nativeIndex: number, native: NativeContentBlock): void {
@@ -358,6 +368,7 @@ export function claudeStream(inventory: string, lifetime: AbortSignal) {
 				const transcript = collapseSystemMessages(context);
 				const systemPrompt = getCurrentSystemPrompt(transcript.messages);
 				const frames = prepareFrames(transcript.messages);
+				const initialSystemMessages = getInitialSystemMessages(transcript.messages);
 				const preparedTools = prepareTools(getCurrentTools(transcript.messages));
 				const signal = AbortSignal.any([
 					lifetime,
@@ -374,11 +385,12 @@ export function claudeStream(inventory: string, lifetime: AbortSignal) {
 					inventory,
 					signal,
 					manifest: preparedTools.manifest,
+					initialSystemMessages,
 					effort: !model.reasoning ? undefined : options?.reasoning === "minimal" ? "low" : options?.reasoning,
 					maxTokens: options?.maxTokens,
 					onEvent: (event) => translator.event(event),
 				});
-				translator.finish(response.message, response.usage);
+				translator.finish(response.message, response.usage, response.initialSystemMessages);
 				output.providerThinkingLevel = options?.reasoning;
 
 				if (output.stopReason === "error" || output.stopReason === "aborted" || output.stopReason === "pending") {

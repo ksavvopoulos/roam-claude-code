@@ -19,6 +19,8 @@ interface ReplayCarrier {
 	version: 1;
 	message: NativeMessage;
 	projection: AssistantProjection;
+	/** Claude Code's environment system messages from the conversation's first request. */
+	initialSystemMessages?: unknown[];
 }
 
 interface AssistantProjection {
@@ -148,6 +150,15 @@ function replayCarrier(message: AssistantMessage): ReplayCarrier | undefined {
 	const diagnostic = message.diagnostics?.find((item) => item.type === NATIVE_REPLAY_DIAGNOSTIC);
 	const candidate = diagnostic?.details?.carrier;
 	return isReplayCarrier(candidate) ? candidate : undefined;
+}
+
+/** The newest stored environment snapshot; it keeps the request prefix stable across processes. */
+export function getInitialSystemMessages(messages: readonly Message[]): unknown[] | undefined {
+	const value = messages
+		.filter((message): message is AssistantMessage => message.role === "assistant")
+		.map((message) => replayCarrier(message)?.initialSystemMessages)
+		.findLast((candidate) => Array.isArray(candidate) && candidate.length > 0);
+	return value ? clone(value) : undefined;
 }
 
 function projectionsEqual(left: AssistantProjection, right: AssistantProjection): boolean {
@@ -346,7 +357,11 @@ export function prepareTools(tools: Tool[]): {
 	return { manifest, piNames };
 }
 
-export function makeReplayDiagnostic(message: NativeMessage, output: AssistantMessage) {
+export function makeReplayDiagnostic(
+	message: NativeMessage,
+	output: AssistantMessage,
+	initialSystemMessages?: readonly unknown[],
+) {
 	// Frames came from JSON. Keep only the replay data, not account/session metadata.
 	return {
 		type: NATIVE_REPLAY_DIAGNOSTIC,
@@ -356,6 +371,7 @@ export function makeReplayDiagnostic(message: NativeMessage, output: AssistantMe
 				version: 1,
 				message: { role: "assistant", content: clone(message.content) },
 				projection: assistantProjection(output),
+				...(initialSystemMessages?.length ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
 			},
 		},
 	} as unknown as AssistantMessageDiagnostic;

@@ -26,6 +26,8 @@ export function cliEnvironment(): NodeJS.ProcessEnv {
 		CLAUDE_CODE_MAX_RETRIES: "0",
 		ENABLE_TOOL_SEARCH: "false",
 		DISABLE_AUTO_COMPACT: "1",
+		DISABLE_COMPACT: "1",
+		CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off",
 	};
 }
 

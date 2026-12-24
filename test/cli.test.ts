@@ -1,5 +1,5 @@
 // Optional wire test: real installed CLI, synthetic credentials, no user config,
-// no subscription or remote inference. Only this fixture sets a local endpoint.
+// no subscription or remote inference. The relay forwards to this local fixture.
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -95,11 +95,13 @@ if (process.argv[2] === "auth") {
 }
 const bin=${JSON.stringify(bin)};
 const home=${JSON.stringify(dir)};
-process.execve(bin,[bin,...process.argv.slice(2)],{...process.env,HOME:home,CLAUDE_CONFIG_DIR:home,ANTHROPIC_API_KEY:"offline-test",ANTHROPIC_BASE_URL:"http://127.0.0.1:${address.port}"});
+process.execve(bin,[bin,...process.argv.slice(2)],{...process.env,HOME:home,CLAUDE_CONFIG_DIR:home,ANTHROPIC_API_KEY:"offline-test"});
 `,
 			{ mode: 0o700 },
 		);
 		process.env.ROAM_CLAUDE_BIN = shim;
+		// The CLI reaches this fixture only through the plugin's turn relay.
+		process.env.ROAM_CLAUDE_UPSTREAM = `http://127.0.0.1:${address.port}`;
 		const stream = claudeStream(fileURLToPath(new URL("../transport/inert-mcp.mjs", import.meta.url)), t.signal);
 		const [pinned] = modelsFromDiscovery([{ value: "claude-opus-5-5" }]);
 		assert.ok(pinned);
