@@ -326,16 +326,19 @@ export function rewriteRequest(
 		throw new Error("Claude Code request is missing its initial user message.");
 	}
 	const canonical = restoreCanonicalUserContent(messages, frames);
-	const pinned = initialSystemMessages?.length
+	// Without a stored snapshot, use the one this request will be stored with.
+	// Otherwise the next request moves the trailing date and misses the cache.
+	const snapshot = initialSystemMessages?.length ? initialSystemMessages : deriveInitialSystemMessages(body);
+	const pinned = snapshot
 		? [
 				canonical[0]!,
-				...(structuredClone(initialSystemMessages) as RequestMessage[]),
+				...(structuredClone(snapshot) as RequestMessage[]),
 				...canonical.slice(leadingSystemEnd(canonical)),
 			]
 		: canonical;
 	const stable = withDateReminderAtEnd(withoutRepeatedSystemMessages(pinned));
 	const injected = native ? withSystemInjections(stable, native.systemInjections) : stable;
-	const rewritten = initialSystemMessages?.length || native ? withReplayBreakpoints(injected) : injected;
+	const rewritten = snapshot || native ? withReplayBreakpoints(injected) : injected;
 	return Buffer.from(
 		JSON.stringify({
 			...payload,

@@ -127,3 +127,20 @@ test("native tool changes keep the earlier request as a prefix", () => {
 		/assistant boundary/,
 	);
 });
+
+test("a replayed history without a snapshot already has the layout of the next request", () => {
+	// A session from before snapshots existed, or one that just switched models.
+	const second = [user("Run it."), assistant("t1"), result("t1", "output one")];
+	const third = [...second, assistant("t2"), result("t2", "output two")];
+	const native: NativeTranscriptPlan = {
+		requestTools: [{ name: "mcp__pi__bash", input_schema: { type: "object" }, cache_control: marker }],
+		systemInjections: [],
+	};
+	for (const plan of [undefined, native]) {
+		const before = rewriteRequest(wire(second), second, undefined, plan);
+		const after = rewriteRequest(wire(third), third, deriveInitialSystemMessages(wire(second)), plan);
+		assert.deepEqual(stripped(after).slice(0, stripped(before).length), stripped(before));
+		assert.equal(before.toString().match(/Today's date is/g)?.length, 1);
+		assert.ok(markers(before) <= 2);
+	}
+});
