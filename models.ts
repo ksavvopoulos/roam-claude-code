@@ -10,6 +10,13 @@ const versioned = /^claude-([a-z][a-z0-9]*)-(\d{1,3})(?:-(\d{1,3}))?(?:-(\d{8}))
 const levels = ["low", "medium", "high", "xhigh", "max"];
 const title = (name: string) => name[0]!.toUpperCase() + name.slice(1);
 
+// The CLI catalog omits context sizes. Claude 5 and later accept 1M tokens, but
+// every request rereads the conversation and an expired cache rewrites all of
+// it, so compact at 400K to protect subscription limits. Others stay at 200K.
+const DEFAULT_WINDOW = 200_000;
+const LARGE_MODEL_WINDOW = 400_000;
+const largeFamilies = ["opus", "sonnet", "haiku", "fable"];
+
 // Roam checks membership in the server catalog before dispatch. Check syntax
 // separately in the worker: CLI arguments must never come from display text.
 export function isModelRoute(id: string) {
@@ -42,7 +49,7 @@ function model(id: string, label: string, contextWindow: number, reasoning: bool
 }
 
 export type ClaudeModel = ReturnType<typeof model>;
-export const FALLBACK_MODELS = aliases.map((alias) => model(alias, title(alias), 200_000, alias !== "haiku"));
+export const FALLBACK_MODELS = aliases.map((alias) => model(alias, title(alias), DEFAULT_WINDOW, alias !== "haiku"));
 
 // Derive names from verified ids, not descriptions. A pin goes to the CLI as
 // that exact id, never back through the moving alias that advertised it.
@@ -59,7 +66,9 @@ function choices(input: unknown): ClaudeModel[] {
 		match?.[0].endsWith("[1m]") ||
 		row.contextWindow === 1_000_000 ||
 		(typeof row.description === "string" && /\b1M context\b/i.test(row.description));
-	const window = large ? 1_000_000 : 200_000;
+	const standard =
+		match && largeFamilies.includes(match[1]!) && Number(match[2]) >= 5 ? LARGE_MODEL_WINDOW : DEFAULT_WINDOW;
+	const window = large ? 1_000_000 : standard;
 	const reasoning = row.supportsEffort === true || row.supportsAdaptiveThinking === true;
 	const label = match
 		? `${title(match[1]!)} ${match[2]}${match[3] ? `.${match[3]}` : ""}${match[4] ? ` (${match[4]})` : ""}`
@@ -70,7 +79,7 @@ function choices(input: unknown): ClaudeModel[] {
 	// Roam requires a listed row for existing sessions to keep using their old ids.
 	if (!aliases.includes(alias)) return pin;
 	const name = alias === "default" ? (match ? `Default (${label})` : "Default") : `${label} (auto)`;
-	return [model(alias, name, alias === "default" || value === alias ? window : 200_000, reasoning, row), ...pin];
+	return [model(alias, name, alias === "default" || value === alias ? window : standard, reasoning, row), ...pin];
 }
 
 export function modelsFromDiscovery(rows: unknown): ClaudeModel[] {

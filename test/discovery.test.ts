@@ -17,7 +17,7 @@ test("one initialize frame discovers a deduplicated pin and retains session alia
 			["opus", "Claude Code · Opus 5.5 (auto)"],
 		],
 	);
-	assert.ok(models.every((item) => item.contextWindow === 200_000 && isModelRoute(item.id)));
+	assert.ok(models.every((item) => item.contextWindow === 400_000 && isModelRoute(item.id)));
 });
 
 test("1M variants retain their CLI suffix; standard and expanded routes stay distinct", () => {
@@ -29,13 +29,32 @@ test("1M variants retain their CLI suffix; standard and expanded routes stay dis
 		{ value: "sonnet", resolvedModel: "claude-sonnet-5", description: "Sonnet 5 with 1M context" },
 	]);
 	const limits = Object.fromEntries(models.map((item) => [item.id, item.contextWindow]));
-	assert.equal(limits["claude-opus-5-5"], 200_000);
+	assert.equal(limits["claude-opus-5-5"], 400_000);
 	assert.equal(limits["claude-opus-5-5[1m]"], 1_000_000);
 	assert.equal(limits.default, 1_000_000);
-	assert.equal(limits.opus, 200_000);
+	assert.equal(limits.opus, 400_000);
 	assert.equal(limits["claude-fable-5-2[1m]"], 1_000_000);
 	assert.equal(limits["claude-sonnet-5[1m]"], 1_000_000);
 	assert.ok(models.every((item) => isModelRoute(item.id)));
+});
+
+test("Claude 5 and later compact at 400K; older and unknown models stay at 200K", () => {
+	const models = modelsFromDiscovery([
+		{ value: "opus", resolvedModel: "claude-opus-5-6" },
+		{ value: "sonnet", resolvedModel: "claude-sonnet-4-6" },
+		{ value: "claude-haiku-4-5-20251001" },
+		{ value: "claude-future-7-2" },
+		{ value: "haiku" },
+	]);
+	assert.deepEqual(Object.fromEntries(models.map((item) => [item.id, item.contextWindow])), {
+		opus: 400_000,
+		"claude-opus-5-6": 400_000,
+		sonnet: 200_000,
+		"claude-sonnet-4-6": 200_000,
+		"claude-haiku-4-5-20251001": 200_000,
+		"claude-future-7-2": 200_000,
+		haiku: 200_000,
+	});
 });
 
 test("new families, dates and effort levels come from each fresh catalog", () => {
