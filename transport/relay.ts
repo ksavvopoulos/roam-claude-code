@@ -1,17 +1,18 @@
-// A loopback relay between one Claude Code process and Anthropic. It forwards
-// exactly one Messages request, lets the plugin rewrite that request first (so
+// A loopback relay between one Claude Code process and Anthropic. Each turn
+// forwards at most one Messages request, lets the plugin rewrite that request first (so
 // Claude Code's per-request additions cannot break the prompt cache), and
 // captures the streamed response before Claude Code processes it.
 //
 // Authenticated request headers pass through this process transiently. They
 // are never stored, logged or included in errors.
 //
-// Mutable state below is owned by one relay instance for one generation.
+// Only the listening socket and private path survive between generations.
 import { randomBytes } from "node:crypto";
 import * as http from "node:http";
 import * as https from "node:https";
 import type { AddressInfo } from "node:net";
 import type { AnthropicStreamEvent, NativeMessage } from "./native-types.ts";
+import type { RewrittenRequest } from "./rewrite.ts";
 
 export const ANTHROPIC_UPSTREAM = "https://api.anthropic.com";
 
@@ -143,43 +144,22 @@ export function validUpstream(value: string): URL {
 	return url;
 }
 
-export class TurnRelay {
-	readonly capture: AnthropicCapture;
-	used = false;
-	denied = 0;
-	status?: number;
-	failure?: string;
-	/** The request no longer matched Roam's history and was not forwarded. */
-	mismatch = false;
-	originalRequestBody?: Buffer;
-	errorBody = Buffer.alloc(0);
-
-	private readonly upstream: URL;
+/** One listener per CLI. No active turn means no upstream access. */
+export class RelayServer {
 	private readonly prefix = `/turn/${randomBytes(32).toString("base64url")}`;
-	private readonly server: http.Server;
-	private readonly sockets = new Set<Destroyable>();
-	private readonly active = new Set<Promise<void>>();
-	private cancelled = false;
-	private readonly transformRequest: (body: Buffer) => Buffer;
-	private readonly betas: readonly string[];
-	private readonly timeoutMs: number;
-
-	constructor(
-		upstream: string,
-		transformRequest: (body: Buffer) => Buffer,
-		onEvent: (event: AnthropicStreamEvent) => void,
-		options: { betas?: readonly string[]; timeoutMs?: number } = {},
-	) {
-		this.upstream = validUpstream(upstream);
-		this.transformRequest = transformRequest;
-		this.betas = options.betas ?? [];
-		this.timeoutMs = options.timeoutMs ?? 300_000;
-		this.capture = new AnthropicCapture(onEvent);
-		this.server = http.createServer((request, response) => {
-			const operation = this.handle(request, response).finally(() => this.active.delete(operation));
-			this.active.add(operation);
-		});
-	}
+	private turn?: TurnRelay;
+	private readonly server = http.createServer((request, response) => {
+		const url = URL.parse(request.url ?? "/", "http://127.0.0.1");
+		if (request.method !== "POST" || url?.pathname !== `${this.prefix}/v1/messages` || request.headers.origin) {
+			response.writeHead(404).end();
+			return;
+		}
+		if (!this.turn) {
+			response.writeHead(400).end();
+			return;
+		}
+		this.turn.accept(request, response, url);
+	});
 
 	async start(): Promise<string> {
 		await new Promise<void>((resolve, reject) => {
@@ -191,6 +171,64 @@ export class TurnRelay {
 		});
 		const address = this.server.address() as AddressInfo;
 		return `http://127.0.0.1:${address.port}${this.prefix}`;
+	}
+
+	begin(turn: TurnRelay): void {
+		if (this.turn) throw new Error("Claude Code relay already in use.");
+		this.turn = turn;
+	}
+
+	end(): void {
+		this.turn?.abort();
+		this.turn = undefined;
+		this.server.closeAllConnections();
+	}
+
+	async close(): Promise<void> {
+		this.end();
+		await new Promise<void>((resolve) => {
+			if (!this.server.listening) return resolve();
+			this.server.close(() => resolve());
+		});
+	}
+}
+
+export class TurnRelay {
+	readonly capture: AnthropicCapture;
+	used = false;
+	forwarded = false;
+	denied = 0;
+	status?: number;
+	failure?: string;
+	/** The request no longer matched Roam's history and was not forwarded. */
+	mismatch = false;
+	initialSystemMessages?: readonly unknown[];
+	errorBody = Buffer.alloc(0);
+
+	private readonly upstream: URL;
+	private readonly sockets = new Set<Destroyable>();
+	private readonly active = new Set<Promise<void>>();
+	private cancelled = false;
+	private readonly transformRequest: (body: Buffer) => RewrittenRequest;
+	private readonly betas: readonly string[];
+	private readonly timeoutMs: number;
+
+	constructor(
+		upstream: string,
+		transformRequest: (body: Buffer) => RewrittenRequest,
+		onEvent: (event: AnthropicStreamEvent) => void,
+		options: { betas?: readonly string[]; timeoutMs?: number } = {},
+	) {
+		this.upstream = validUpstream(upstream);
+		this.transformRequest = transformRequest;
+		this.betas = options.betas ?? [];
+		this.timeoutMs = options.timeoutMs ?? 300_000;
+		this.capture = new AnthropicCapture(onEvent);
+	}
+
+	accept(request: http.IncomingMessage, response: http.ServerResponse, url: URL): void {
+		const operation = this.handle(request, response, url).finally(() => this.active.delete(operation));
+		this.active.add(operation);
 	}
 
 	/** Anthropic's error message, without echoing arbitrary response bodies. */
@@ -209,39 +247,26 @@ export class TurnRelay {
 		this.cancelled = true;
 		for (const socket of this.sockets) socket.destroy(new Error("Claude Code request aborted"));
 		this.sockets.clear();
-		this.server.closeAllConnections();
 	}
 
 	async settled(): Promise<void> {
 		await Promise.allSettled([...this.active]);
 	}
 
-	async close(): Promise<void> {
-		this.abort();
-		await new Promise<void>((resolve) => {
-			if (!this.server.listening) return resolve();
-			this.server.close(() => resolve());
-		});
-		await this.settled();
-	}
-
 	private rewrite(body: Buffer): Buffer | undefined {
 		try {
-			return this.transformRequest(body);
+			const rewritten = this.transformRequest(body);
+			this.initialSystemMessages = rewritten.initialSystemMessages;
+			return rewritten.body;
 		} catch {
 			this.mismatch = true;
 			return undefined;
 		}
 	}
 
-	private async handle(request: http.IncomingMessage, response: http.ServerResponse): Promise<void> {
-		const requestUrl = new URL(request.url ?? "/", "http://127.0.0.1");
-		if (request.method !== "POST" || requestUrl.pathname !== `${this.prefix}/v1/messages` || request.headers.origin) {
-			response.writeHead(404).end();
-			return;
-		}
+	private async handle(request: http.IncomingMessage, response: http.ServerResponse, requestUrl: URL): Promise<void> {
 		// Claude Code may try another generation after an inert tool call. Roam
-		// owns the agent loop, so only the first request of a process is forwarded.
+		// owns the agent loop, so only the first request of a turn is forwarded.
 		if (this.cancelled || this.used) {
 			this.denied += 1;
 			const body = Buffer.from(
@@ -259,9 +284,7 @@ export class TurnRelay {
 
 		let upstreamRequest: http.ClientRequest | undefined;
 		try {
-			const original = await readBody(request);
-			this.originalRequestBody = original;
-			const body = this.rewrite(original);
+			const body = this.rewrite(await readBody(request));
 			if (!body) {
 				response.writeHead(400).end();
 				return;
@@ -275,6 +298,7 @@ export class TurnRelay {
 			);
 			const pathPrefix = this.upstream.pathname.replace(/\/$/u, "");
 			const transport = this.upstream.protocol === "https:" ? https : http;
+			this.forwarded = true;
 			const outgoing = transport.request({
 				protocol: this.upstream.protocol,
 				hostname: this.upstream.hostname,

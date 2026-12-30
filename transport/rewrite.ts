@@ -1,8 +1,8 @@
 // Rewrites Claude Code's Messages request before the relay forwards it, so
 // that consecutive generations share a stable prompt-cache prefix.
 //
-// Each generation replays Roam's history into a fresh Claude Code process,
-// which adds per-request content: account reminders in the newest user message
+// Whether continuing or replaying history, Claude Code adds per-request
+// content: account reminders in the newest user message
 // or tool result, and environment and date system messages at moving
 // positions. Left alone, the newest turn changes on the next request and the
 // cache is written again from there. This module:
@@ -18,6 +18,7 @@
 //     tool changes before the assistant messages that followed them.
 //
 // Adapted from pi-claude-code (see LICENSE).
+import { isDeepStrictEqual } from "node:util";
 import type { NativeFrame } from "./native-types.ts";
 import type { NativeSystemInjection, NativeTranscriptPlan } from "./transcript.ts";
 
@@ -50,20 +51,30 @@ export function withoutCacheControl(value: unknown): unknown {
 }
 
 /** Block level only: a cache_control key inside a tool call's input is the model's own data. */
+function hasBlockMarker(block: unknown): block is Block & { cache_control: unknown } {
+	return isBlock(block) && "cache_control" in block;
+}
+
+function withoutBlockMarker(block: unknown): unknown {
+	if (!hasBlockMarker(block)) return block;
+	const { cache_control: _marker, ...rest } = block;
+	return rest;
+}
+
 function withoutBlockMarkers(content: unknown): unknown {
-	if (!Array.isArray(content)) return content;
-	return content.map((block) => {
-		if (!isBlock(block) || !("cache_control" in block)) return block;
-		const { cache_control: _marker, ...rest } = block;
-		return rest;
+	return Array.isArray(content) && content.some(hasBlockMarker) ? content.map(withoutBlockMarker) : content;
+}
+
+function withLastBlockMarked(blocks: unknown[]): unknown[] {
+	return blocks.map((block, index) => {
+		const clean = withoutBlockMarker(block);
+		return index === blocks.length - 1 && isBlock(clean) ? { ...clean, cache_control: BREAKPOINT } : clean;
 	});
 }
 
 function withBreakpoint(message: RequestMessage): RequestMessage {
-	const blocks = withoutBlockMarkers(asBlocks(message.content)) as unknown[];
-	const last = blocks.at(-1);
-	if (!isBlock(last)) return message;
-	return { ...message, content: [...blocks.slice(0, -1), { ...last, cache_control: { ...BREAKPOINT } }] };
+	const blocks = asBlocks(message.content);
+	return isBlock(blocks.at(-1)) ? { ...message, content: withLastBlockMarked(blocks) } : message;
 }
 
 function contentText(content: unknown): string {
@@ -72,43 +83,20 @@ function contentText(content: unknown): string {
 		.join("");
 }
 
-function requestMessages(body: Buffer | undefined): RequestMessage[] | undefined {
-	if (!body) return undefined;
-	try {
-		const payload = JSON.parse(body.toString("utf8")) as { messages?: unknown };
-		return Array.isArray(payload.messages) ? (payload.messages as RequestMessage[]) : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
 /** Index after the system messages that follow the first user message. */
 function leadingSystemEnd(messages: readonly RequestMessage[]): number {
 	const end = messages.findIndex((message, index) => index > 0 && message.role !== "system");
 	return end < 0 ? messages.length : end;
 }
 
-function leadingSystemText(messages: readonly RequestMessage[]): string {
-	return messages
-		.slice(1, leadingSystemEnd(messages))
-		.map((message) => contentText(message.content))
-		.join("\n");
-}
-
-/**
- * Claude Code's environment system messages as sent with the conversation's
- * first request: those after the first user message, plus a trailing date
- * reminder when the request replayed an older history.
- */
-export function deriveInitialSystemMessages(body: Buffer | undefined): unknown[] | undefined {
-	const messages = requestMessages(body);
-	if (messages?.[0]?.role !== "user") return undefined;
+function initialSystems(messages: readonly RequestMessage[]): RequestMessage[] | undefined {
 	const end = leadingSystemEnd(messages);
-	const trailing = messages.slice(end).reverse();
-	const tailLength = trailing.findIndex((message) => message.role !== "system");
-	const tail = tailLength < 0 ? [] : messages.slice(messages.length - tailLength);
-	const systems = [...messages.slice(1, end), ...tail];
-	return systems.length ? structuredClone(systems) : undefined;
+	const systems = messages.slice(1, end);
+	if (end < messages.length) {
+		const last = messages.findLastIndex((message) => message.role !== "system");
+		for (let index = last + 1; index < messages.length; index++) systems.push(messages[index]!);
+	}
+	return systems.length ? systems : undefined;
 }
 
 /** Claude Code's note after an image it downscaled, mapping coordinates to the original. */
@@ -132,7 +120,7 @@ function isMediaRemovedNote(block: unknown): boolean {
 }
 
 function countImages(blocks: readonly unknown[]): number {
-	return blocks.filter((block) => isBlock(block) && block.type === "image").length;
+	return blocks.reduce<number>((count, block) => (isBlock(block) && block.type === "image" ? count + 1 : count), 0);
 }
 
 /**
@@ -143,53 +131,49 @@ function countImages(blocks: readonly unknown[]): number {
  * with its placeholder note.
  */
 function alignCanonicalContent(canonical: readonly unknown[], wire: readonly unknown[], where: string): unknown[] {
-	interface State {
-		output: unknown[];
-		cursor: number;
-		removed: number;
-	}
-	const initial: State = { output: [], cursor: 0, removed: Math.max(0, countImages(canonical) - countImages(wire)) };
-	const final = canonical.reduce<State>((state, block, blockIndex) => {
+	const output: unknown[] = [];
+	let cursor = 0;
+	let removed = countImages(canonical) - countImages(wire);
+	// An omitted image need not have a placeholder. Don't consume later blocks
+	// looking for one once we've passed the last such note.
+	const lastNote = removed > 0 ? wire.findLastIndex(isMediaRemovedNote) : -1;
+	for (const [blockIndex, block] of canonical.entries()) {
 		if (!isBlock(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}.`);
-		if (block.type === "image" && state.removed > 0) {
-			const note = wire.findIndex((candidate, position) => position >= state.cursor && isMediaRemovedNote(candidate));
-			return note < 0
-				? { ...state, removed: state.removed - 1 }
-				: {
-						output: [...state.output, withoutCacheControl(wire[note])],
-						cursor: note + 1,
-						removed: state.removed - 1,
-					};
+		if (block.type === "image" && removed > 0) {
+			removed--;
+			if (cursor <= lastNote) {
+				while (!isMediaRemovedNote(wire[cursor])) cursor++;
+				output.push(withoutCacheControl(wire[cursor++]));
+			}
+			continue;
 		}
-		const index = wire.findIndex(
-			(candidate, position) =>
-				position >= state.cursor &&
+		while (cursor < wire.length) {
+			const candidate = wire[cursor];
+			if (
 				isBlock(candidate) &&
 				candidate.type === block.type &&
-				(block.type !== "tool_result" || candidate.tool_use_id === block.tool_use_id),
-		);
-		if (index < 0) throw new Error(`Claude Code request lost a ${String(block.type)} block in ${where}.`);
-		const native = wire[index] as Block;
-		if (block.type === "image") {
-			// Roam's own note after an image it resized is canonical and matched as text.
-			const note = isImageScaleNote(wire[index + 1]) && !isImageScaleNote(canonical[blockIndex + 1]);
-			return {
-				...state,
-				output: [
-					...state.output,
-					withoutCacheControl(native),
-					...(note ? [withoutCacheControl(wire[index + 1])] : []),
-				],
-				cursor: index + (note ? 2 : 1),
-			};
+				(block.type !== "tool_result" || candidate.tool_use_id === block.tool_use_id)
+			) {
+				break;
+			}
+			cursor++;
 		}
-		const rebuilt =
-			block.type === "tool_result" && Array.isArray(block.content) && Array.isArray(native.content)
-				? { ...structuredClone(block), content: alignCanonicalContent(block.content, native.content, where) }
-				: structuredClone(block);
-		return { ...state, output: [...state.output, rebuilt], cursor: index + 1 };
-	}, initial);
-	return final.output;
+		if (cursor === wire.length) throw new Error(`Claude Code request lost a ${String(block.type)} block in ${where}.`);
+		const native = wire[cursor++] as Block;
+		if (block.type === "image") {
+			output.push(withoutCacheControl(native));
+			// Roam's own note after an image it resized is canonical and matched as text.
+			if (isImageScaleNote(wire[cursor]) && !isImageScaleNote(canonical[blockIndex + 1])) {
+				output.push(withoutCacheControl(wire[cursor++]));
+			}
+		} else if (block.type === "tool_result" && Array.isArray(block.content) && Array.isArray(native.content)) {
+			output.push({ ...block, content: alignCanonicalContent(block.content, native.content, where) });
+		} else {
+			// The rewrite only reads these blocks before serializing the result.
+			output.push(block);
+		}
+	}
+	return output;
 }
 
 /** Replace every user message's content with Roam's canonical content for it. */
@@ -198,36 +182,22 @@ function restoreCanonicalUserContent(
 	frames: readonly NativeFrame[],
 ): RequestMessage[] {
 	const canonical = frames.filter((frame) => frame.type === "user");
-	const userCount = messages.filter((message) => message.role === "user").length;
+	const userCount = messages.reduce((count, message) => (message.role === "user" ? count + 1 : count), 0);
 	if (userCount !== canonical.length) {
 		throw new Error(`Claude Code request has ${userCount} user messages where Roam's history has ${canonical.length}.`);
 	}
-	return messages.map((message, index) => {
+	const users = canonical.entries();
+	return messages.map((message) => {
 		if (message.role !== "user") return message;
-		const ordinal = messages.slice(0, index).filter((item) => item.role === "user").length;
+		const [ordinal, frame] = users.next().value!;
 		const wire = asBlocks(message.content);
-		const content = alignCanonicalContent(canonical[ordinal]!.message.content, wire, `user message ${ordinal}`);
+		const content = alignCanonicalContent(frame.message.content, wire, `user message ${ordinal}`);
 		// Keep Claude Code's breakpoint on this message even if it marked a dropped block.
 		const marker = (wire.findLast((block) => isBlock(block) && block.cache_control) as Block | undefined)
 			?.cache_control;
 		const last = content.at(-1);
-		return marker && isBlock(last)
-			? { ...message, content: [...content.slice(0, -1), { ...last, cache_control: structuredClone(marker) }] }
-			: { ...message, content };
-	});
-}
-
-/**
- * Drop later system messages that only repeat the leading ones, such as the
- * date reminder Claude Code appends after the newest message of a replay.
- */
-function withoutRepeatedSystemMessages(messages: readonly RequestMessage[]): RequestMessage[] {
-	const end = leadingSystemEnd(messages);
-	const leading = leadingSystemText(messages);
-	return messages.filter((message, index) => {
-		if (index < end || message.role !== "system") return true;
-		const text = contentText(message.content);
-		return !text || !leading.includes(text);
+		if (marker && isBlock(last)) content[content.length - 1] = { ...last, cache_control: marker };
+		return { ...message, content };
 	});
 }
 
@@ -239,29 +209,37 @@ function dateReminderText(block: unknown): string | undefined {
 }
 
 /**
- * After the date changes, keep only the newest date reminder, at the end of the
- * request after the final breakpoint, so the cached prefix stays the same.
+ * Drop repeats of the leading environment, and move only the newest changed
+ * date to the end of the request so the cached prefix stays the same.
  */
-function withDateReminderAtEnd(messages: readonly RequestMessage[]): RequestMessage[] {
+function stableSystemMessages(messages: readonly RequestMessage[]): RequestMessage[] {
 	const end = leadingSystemEnd(messages);
-	const isLater = (message: RequestMessage, index: number) => index >= end && message.role === "system";
-	const dates = messages.flatMap((message, index) =>
-		isLater(message, index)
-			? asBlocks(message.content)
-					.map(dateReminderText)
-					.filter((date) => date !== undefined)
-			: [],
-	);
-	const output = messages.flatMap((message, index) => {
-		if (!isLater(message, index)) return [message];
+	const leading = messages
+		.slice(1, end)
+		.map((message) => contentText(message.content))
+		.join("\n");
+	const output = messages.slice(0, end);
+	const dates: string[] = [];
+	for (let index = end; index < messages.length; index++) {
+		const message = messages[index]!;
+		if (message.role !== "system") {
+			output.push(message);
+			continue;
+		}
+		const text = contentText(message.content);
+		if (text && leading.includes(text)) continue;
 		const blocks = asBlocks(message.content);
-		const rest = blocks.filter((block) => dateReminderText(block) === undefined);
-		if (rest.length === blocks.length) return [message];
-		return rest.length ? [{ ...message, content: rest }] : [];
-	});
+		const rest = blocks.filter((block) => {
+			const date = dateReminderText(block);
+			if (date) dates.push(date);
+			return !date;
+		});
+		if (rest.length === blocks.length) output.push(message);
+		else if (rest.length) output.push({ ...message, content: rest });
+	}
 	const newest = dates.at(-1);
-	if (!newest || leadingSystemText(messages).includes(newest)) return output;
-	return [...output, { role: "system", content: newest }];
+	if (newest && !leading.includes(newest)) output.push({ role: "system", content: newest });
+	return output;
 }
 
 /**
@@ -271,47 +249,95 @@ function withDateReminderAtEnd(messages: readonly RequestMessage[]): RequestMess
  * trailing system messages: they move on the next turn.
  */
 function withReplayBreakpoints(messages: readonly RequestMessage[]): RequestMessage[] {
-	const userIndexes = messages.flatMap((message, index) => (message.role === "user" ? [index] : []));
-	const previous = userIndexes.length >= 3 ? userIndexes.at(-2) : undefined;
 	const final = messages.findLastIndex((message) => message.role !== "system");
+	const recentUsers: number[] = [];
+	for (let index = final; index >= 0 && recentUsers.length < 3; index--) {
+		if (messages[index]!.role === "user") recentUsers.push(index);
+	}
+	const previous = recentUsers.length === 3 ? recentUsers[1] : undefined;
 	return messages.map((message, index) => {
 		if (index === previous || index === final) return withBreakpoint(message);
 		if (message.role === "system") {
 			const environment = index === 1 && previous === undefined && index < final;
 			return environment ? message : { ...message, content: withoutCacheControl(message.content) };
 		}
-		return { ...message, content: withoutBlockMarkers(message.content) };
+		const content = withoutBlockMarkers(message.content);
+		return content === message.content ? message : { ...message, content };
 	});
 }
 
 function withSystemInjections(
 	messages: readonly RequestMessage[],
 	injections: readonly NativeSystemInjection[],
-): RequestMessage[] {
-	const system = (injection: NativeSystemInjection): RequestMessage => ({
-		role: "system",
-		content: structuredClone(injection.content),
-	});
-	const assistants = messages.filter((message) => message.role === "assistant").length;
+): readonly RequestMessage[] {
+	if (!injections.length) return messages;
+	const groups = Map.groupBy(injections, (item) => item.beforeAssistant);
+	const placed: RequestMessage[] = [];
+	const append = (boundary: number | null) => {
+		const group = groups.get(boundary);
+		if (!group) return;
+		for (const { content } of group) placed.push({ role: "system", content });
+	};
+	let assistants = 0;
+	for (const message of messages) {
+		if (message.role === "assistant") append(assistants++);
+		placed.push(message);
+	}
 	if (injections.some((item) => item.beforeAssistant !== null && item.beforeAssistant >= assistants)) {
 		throw new Error("Claude Code request lost an assistant boundary needed by system history.");
 	}
-	const before = (ordinal: number) =>
-		injections.filter((item) => item.beforeAssistant === ordinal).map(system);
-	const placed = messages.flatMap((message, index) => {
-		if (message.role !== "assistant") return [message];
-		const ordinal = messages.slice(0, index).filter((item) => item.role === "assistant").length;
-		return [...before(ordinal), message];
-	});
-	return [...placed, ...injections.filter((item) => item.beforeAssistant === null).map(system)];
+	append(null);
+	return placed;
 }
 
 /** One system-prompt breakpoint: the tools carry the other one in native mode. */
 function withLeadingSystemBreakpoint(system: unknown): unknown {
-	if (!Array.isArray(system) || system.length === 0) return system;
-	const blocks = withoutBlockMarkers(system) as unknown[];
-	const last = blocks.at(-1);
-	return isBlock(last) ? [...blocks.slice(0, -1), { ...last, cache_control: { ...BREAKPOINT } }] : blocks;
+	return Array.isArray(system) ? withLastBlockMarked(system) : system;
+}
+
+// A warm CLI already holds the inert tool denial. A late follow-up from that
+// call can look like the next request, even with the right tool_use_id. Require
+// proof that the CLI has consumed THIS input before substituting Roam's results.
+// restoreCanonicalUserContent drops the extra text block on this and later turns.
+function validateContinuation(messages: RequestMessage[], frames: readonly NativeFrame[], marker: string): void {
+	const last = messages.findLast((message) => message.role === "user");
+	if (!asBlocks(last?.content).some((block) => isBlock(block) && block.type === "text" && block.text === marker)) {
+		throw new Error("Claude Code did not consume the continuation.");
+	}
+	const assistants = frames.filter((frame) => frame.type === "assistant").values();
+	for (const message of messages) {
+		if (message.role !== "assistant") continue;
+		const expected = assistants.next().value?.message.content;
+		const wire = asBlocks(message.content);
+		if (!expected || expected.length !== wire.length || !expected.every((block, i) => matchesBlock(block, wire[i]))) {
+			throw new Error("Claude Code changed assistant history.");
+		}
+	}
+	if (!assistants.next().done) throw new Error("Claude Code changed assistant history.");
+}
+
+// The Messages stream tags a direct tool call with caller: {type: "direct"}.
+// Claude Code drops exactly that metadata when serializing assistant history.
+// Allow only its omission, never a changed caller or a change inside tool input.
+function matchesBlock(expected: unknown, wire: unknown): boolean {
+	const actual = withoutBlockMarker(wire);
+	if (
+		isBlock(expected) &&
+		expected.type === "tool_use" &&
+		isBlock(actual) &&
+		!("caller" in actual) &&
+		isDeepStrictEqual(expected.caller, { type: "direct" })
+	) {
+		const { caller: _caller, ...rest } = expected;
+		return isDeepStrictEqual(rest, actual);
+	}
+	return isDeepStrictEqual(expected, actual);
+}
+
+// Keep only the pinned environment for the reply, not the incoming body.
+export interface RewrittenRequest {
+	body: Buffer;
+	initialSystemMessages?: readonly unknown[];
 }
 
 export function rewriteRequest(
@@ -319,33 +345,30 @@ export function rewriteRequest(
 	frames: readonly NativeFrame[],
 	initialSystemMessages: readonly unknown[] | undefined,
 	native?: NativeTranscriptPlan,
-): Buffer {
+	continuationMarker?: string,
+): RewrittenRequest {
 	const payload = JSON.parse(body.toString("utf8")) as { messages?: RequestMessage[]; system?: unknown };
 	const messages = payload.messages;
 	if (!Array.isArray(messages) || messages[0]?.role !== "user") {
 		throw new Error("Claude Code request is missing its initial user message.");
 	}
+	if (continuationMarker) validateContinuation(messages, frames, continuationMarker);
 	const canonical = restoreCanonicalUserContent(messages, frames);
 	// Without a stored snapshot, use the one this request will be stored with.
 	// Otherwise the next request moves the trailing date and misses the cache.
-	const snapshot = initialSystemMessages?.length ? initialSystemMessages : deriveInitialSystemMessages(body);
+	const snapshot = initialSystemMessages?.length ? initialSystemMessages : initialSystems(messages);
 	const pinned = snapshot
-		? [
-				canonical[0]!,
-				...(structuredClone(snapshot) as RequestMessage[]),
-				...canonical.slice(leadingSystemEnd(canonical)),
-			]
+		? [canonical[0]!, ...(snapshot as readonly RequestMessage[]), ...canonical.slice(leadingSystemEnd(canonical))]
 		: canonical;
-	const stable = withDateReminderAtEnd(withoutRepeatedSystemMessages(pinned));
+	const stable = stableSystemMessages(pinned);
 	const injected = native ? withSystemInjections(stable, native.systemInjections) : stable;
 	const rewritten = snapshot || native ? withReplayBreakpoints(injected) : injected;
-	return Buffer.from(
+	const encoded = Buffer.from(
 		JSON.stringify({
 			...payload,
 			messages: rewritten,
-			...(native
-				? { tools: structuredClone(native.requestTools), system: withLeadingSystemBreakpoint(payload.system) }
-				: {}),
+			...(native ? { tools: native.requestTools, system: withLeadingSystemBreakpoint(payload.system) } : {}),
 		}),
 	);
+	return { body: encoded, initialSystemMessages: snapshot };
 }

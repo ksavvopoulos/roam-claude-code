@@ -20,6 +20,7 @@ import type { NativeContentBlock, NativeFrame, NativeMessage } from "./native-ty
 export const TOOL_PREFIX = "mcp__pi__";
 export const NATIVE_REPLAY_DIAGNOSTIC = "claude-code.native-assistant.v1";
 export const NATIVE_TOOL_CHANGES_BETA = "mid-conversation-tool-changes-2026-07-01";
+export const INLINE_TOOLS_BETA = "inline-tools-2026-09-15";
 
 // Keeps the deferred-tool prompt scaffolding stable from the first request on.
 const DEFERRED_TOOL_PLACEHOLDER = {
@@ -37,6 +38,7 @@ export interface NativeSystemInjection {
 
 /** Anthropic's cache-preserving form of a transcript's later system and tool changes. */
 export interface NativeTranscriptPlan {
+	inline?: boolean;
 	requestTools: Record<string, unknown>[];
 	systemInjections: NativeSystemInjection[];
 }
@@ -154,16 +156,18 @@ function clone<T>(value: T): T {
 	return structuredClone(value);
 }
 
-function assistantProjection(message: AssistantMessage): AssistantProjection {
-	const text = message.content
-		.filter((block): block is TextContent => block.type === "text")
-		.map((block) => block.text)
-		.join("")
-		.trim();
-	const toolCalls = message.content
-		.filter((block) => block.type === "toolCall")
-		.map((block) => ({ id: block.id, name: block.name, input: clone(block.arguments) as Record<string, unknown> }));
-	return { text, toolCalls };
+function assistantProjection(message: AssistantMessage, copyInputs = false): AssistantProjection {
+	const text: string[] = [];
+	const toolCalls: AssistantProjection["toolCalls"] = [];
+	for (const block of message.content) {
+		if (block.type === "text") text.push(block.text);
+		if (block.type === "toolCall") {
+			// Borrow inputs for comparison; only the persisted diagnostic needs a snapshot.
+			const input = block.arguments as Record<string, unknown>;
+			toolCalls.push({ id: block.id, name: block.name, input: copyInputs ? clone(input) : input });
+		}
+	}
+	return { text: text.join("").trim(), toolCalls };
 }
 
 function isReplayCarrier(value: unknown): value is ReplayCarrier {
@@ -180,11 +184,13 @@ function replayCarrier(message: AssistantMessage): ReplayCarrier | undefined {
 
 /** The newest stored environment snapshot; it keeps the request prefix stable across processes. */
 export function getInitialSystemMessages(messages: readonly Message[]): unknown[] | undefined {
-	const value = messages
-		.filter((message): message is AssistantMessage => message.role === "assistant")
-		.map((message) => replayCarrier(message)?.initialSystemMessages)
-		.findLast((candidate) => Array.isArray(candidate) && candidate.length > 0);
-	return value ? clone(value) : undefined;
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role !== "assistant") continue;
+		const snapshot = replayCarrier(message)?.initialSystemMessages;
+		if (Array.isArray(snapshot) && snapshot.length > 0) return clone(snapshot);
+	}
+	return undefined;
 }
 
 function projectionsEqual(left: AssistantProjection, right: AssistantProjection): boolean {
@@ -390,64 +396,96 @@ export function prepareTools(tools: Tool[]): {
 	return { manifest, nativeTools, piNames };
 }
 
-function nativeSystemBlocks(message: SystemMessage): Record<string, unknown>[] {
+function nativeSystemBlocks(message: SystemMessage, inline: boolean): Record<string, unknown>[] {
 	const text = renderSystemMessageUpdate(message);
 	const reference = (tool: { name: string }) => ({ type: "tool_reference", name: `${TOOL_PREFIX}${wireToolName(tool.name)}` });
+	const added = message.toolsAdded ?? [];
+	// The SDK's inline form replaces a definition by name in a single block.
+	// Removing it in the same update would withdraw the replacement too.
+	const replacements = inline ? new Set(added.map((tool) => tool.name)) : undefined;
+	const removed = (message.toolsRemoved ?? []).filter((tool) => !replacements?.has(tool.name));
+	const additions = inline
+		? prepareTools(added).nativeTools.map((definition) => ({ type: "tool_definition", definition }))
+		: added.map(reference);
 	return [
 		...(text ? [{ type: "text", text: sanitizeSurrogates(text) }] : []),
-		...(message.toolsRemoved ?? []).map((tool) => ({ type: "tool_removal", tool: reference(tool) })),
-		...(message.toolsAdded ?? []).map((tool) => ({ type: "tool_addition", tool: reference(tool) })),
+		...removed.map((tool) => ({ type: "tool_removal", tool: reference(tool) })),
+		...additions.map((tool) => ({ type: "tool_addition", tool })),
 	];
+}
+
+function hasAssistantContent(message: AssistantMessage): boolean {
+	// Counting boundaries does not need to reconstruct or copy a turn when
+	// both the stored and canonical forms are nonempty, even after an edit.
+	const carrier = replayCarrier(message);
+	if (!carrier || carrier.message.content?.length) {
+		for (const block of message.content) {
+			if (block.type === "toolCall" || (block.type === "text" && block.text.trim())) return true;
+		}
+	}
+	// Empty or thinking-only turns can depend on projection validation.
+	return assistantContent(message).length > 0;
+}
+
+function systemInjections(messages: Message[], inline: boolean): NativeSystemInjection[] {
+	const injections: NativeSystemInjection[] = [];
+	const pending: NativeSystemInjection["content"][] = [];
+	const lastSystem = messages.findLastIndex((message) => message.role === "system");
+	let assistants = 0;
+	for (let index = 1; index < messages.length; index++) {
+		if (index > lastSystem && !pending.length) break;
+		const message = messages[index]!;
+		if (message.role === "system") {
+			const blocks = nativeSystemBlocks(message, inline);
+			if (blocks.length) pending.push(blocks);
+		} else if (message.role === "assistant" && hasAssistantContent(message)) {
+			// Pending changes attach to the next assistant with replayable content.
+			for (const content of pending) injections.push({ beforeAssistant: assistants, content });
+			pending.length = 0;
+			assistants++;
+		}
+	}
+	for (const content of pending) injections.push({ beforeAssistant: null, content });
+	return injections;
 }
 
 /**
  * Keep later system prompt and tool changes where they happened instead of
  * collapsing them into the first request's prefix. The request declares the
- * initial tools with a cache breakpoint, then a deferred placeholder and every
- * later tool as deferred; each change becomes a system message before the
- * assistant message that followed it. Undefined when the transcript cannot use
- * this form, for example when a tool was redefined under the same name.
+ * initial tools with a cache breakpoint, then a deferred placeholder. Normally
+ * later tools are deferred and referenced by name. When a name changes meaning,
+ * follow pi-ai's inline-tools format so each turn sees its original definition.
+ * `currentTools`, if supplied, is prepareTools(getCurrentTools(messages)).
  */
-export function prepareNativeTranscript(messages: Message[]): NativeTranscriptPlan | undefined {
+export function prepareNativeTranscript(
+	messages: Message[],
+	currentTools?: ReturnType<typeof prepareTools>,
+): NativeTranscriptPlan | undefined {
 	const initialTools = getInitialSystemMessage(messages)?.toolsAdded ?? [];
-	if (initialTools.length === 0 || hasToolRedefinitions(messages)) return undefined;
-
-	const declared = getDeclaredTools(messages);
-	const { nativeTools } = prepareTools(declared);
+	if (initialTools.length === 0) return undefined;
+	const inline = hasToolRedefinitions(messages);
+	const declared = inline ? initialTools : getDeclaredTools(messages);
+	// With redefinitions ruled out, matching Pi names in declaration order
+	// also means matching definitions. Removals can shrink or reorder the set.
+	const matchesCurrent =
+		!inline &&
+		currentTools &&
+		currentTools.manifest.length === declared.length &&
+		declared.every((tool, index) => currentTools.piNames.get(currentTools.manifest[index]!.name) === tool.name);
+	const { nativeTools } = matchesCurrent ? currentTools : prepareTools(declared);
 	// Keyed by Pi name: tool changes and replayed calls carry Pi names; the wire name may be an alias.
 	const nativeByName = new Map(declared.map((tool, index) => [tool.name, nativeTools[index]!]));
 	const initialNames = new Set(initialTools.map((tool) => tool.name));
-	const initialNative = initialTools.map((tool, index) => ({
-		...structuredClone(nativeByName.get(tool.name)!),
+	// Decorate fresh outer definitions; the normalized schemas are read-only.
+	const requestTools: Record<string, unknown>[] = initialTools.map((tool, index) => ({
+		...nativeByName.get(tool.name)!,
 		...(index === initialTools.length - 1 ? { cache_control: { type: "ephemeral", ttl: "1h" } } : {}),
 	}));
-	const laterNative = declared
-		.filter((tool) => !initialNames.has(tool.name))
-		.map((tool) => ({ ...structuredClone(nativeByName.get(tool.name)!), defer_loading: true }));
-
-	// Pending changes attach to the next assistant message that has replayable content.
-	const { injections, pending } = messages.slice(1).reduce<{
-		injections: NativeSystemInjection[];
-		pending: Record<string, unknown>[][];
-		assistants: number;
-	}>(
-		(state, message) => {
-			if (message.role === "system") {
-				const blocks = nativeSystemBlocks(message);
-				return blocks.length ? { ...state, pending: [...state.pending, blocks] } : state;
-			}
-			if (message.role === "assistant" && assistantContent(message).length > 0) {
-				const flushed = state.pending.map((content) => ({ beforeAssistant: state.assistants, content }));
-				return { injections: [...state.injections, ...flushed], pending: [], assistants: state.assistants + 1 };
-			}
-			return state;
-		},
-		{ injections: [], pending: [], assistants: 0 },
-	);
-	return {
-		requestTools: [...initialNative, structuredClone(DEFERRED_TOOL_PLACEHOLDER), ...laterNative],
-		systemInjections: [...injections, ...pending.map((content) => ({ beforeAssistant: null, content }))],
-	};
+	requestTools.push(clone(DEFERRED_TOOL_PLACEHOLDER));
+	for (const tool of declared) {
+		if (!initialNames.has(tool.name)) requestTools.push({ ...nativeByName.get(tool.name)!, defer_loading: true });
+	}
+	return { inline, requestTools, systemInjections: systemInjections(messages, inline) };
 }
 
 export function makeReplayDiagnostic(
@@ -463,7 +501,7 @@ export function makeReplayDiagnostic(
 			carrier: {
 				version: 1,
 				message: { role: "assistant", content: clone(message.content) },
-				projection: assistantProjection(output),
+				projection: assistantProjection(output, true),
 				...(initialSystemMessages?.length ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
 			},
 		},

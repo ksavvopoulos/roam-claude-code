@@ -3,7 +3,6 @@ import {
 	type AssistantMessage,
 	type AssistantMessageEventStream,
 	calculateCost,
-	collapseSystemMessages,
 	createAssistantMessageEventStream,
 	getCurrentSystemPrompt,
 	getCurrentTools,
@@ -16,8 +15,9 @@ import {
 	type ToolCall,
 	type TranscriptContext,
 } from "@earendil-works/pi-roam/v1/worker";
-import { NativeToolChangesRejected, runClaudeRequest } from "./claude-cli.ts";
-import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
+import { emptyStats, LARGE_BATCH_CHARS, type PerformanceStats, type Sample } from "../performance.ts";
+import { createClaudeRunner, NativeToolChangesRejected } from "./claude-cli.ts";
+import type { AnthropicStreamEvent, NativeContentBlock, NativeFrame, NativeMessage, NativeUsage } from "./native-types.ts";
 import {
 	getInitialSystemMessages,
 	makeReplayDiagnostic,
@@ -28,11 +28,6 @@ import {
 	type NativeTranscriptPlan,
 	TOOL_PREFIX,
 } from "./transcript.ts";
-
-// Models that refused native mid-conversation tool changes. Owned by this
-// worker and only ever added to: the next generation uses the collapsed form
-// at once instead of paying for another refused request.
-const nativeRejected = new Set<string>();
 
 interface IndexedText {
 	type: "text";
@@ -296,7 +291,11 @@ class EventTranslator {
 			block.thinkingSignature = (block.thinkingSignature ?? "") + delta.signature;
 		} else if (delta.type === "input_json_delta" && block.type === "toolCall") {
 			block.partialJson += delta.partial_json;
-			block.arguments = parseArguments(block.partialJson, block.arguments);
+			// Only a closing brace can finish an argument object. Avoid reparsing
+			// the whole buffer on every fragment. The stop event still parses it.
+			if (delta.partial_json.trimEnd().endsWith("}")) {
+				block.arguments = parseArguments(block.partialJson, block.arguments);
+			}
 			this.stream.push({ type: "toolcall_delta", contentIndex, delta: delta.partial_json, partial: this.output });
 		}
 	}
@@ -353,12 +352,39 @@ export function normalizeError(error: unknown): string {
 	return message;
 }
 
-export function claudeStream(inventory: string, lifetime: AbortSignal) {
+// Count only the new frame. Replayed results are not new work, and images
+// are not text: their encoded size would dwarf every other measurement.
+function countResults(sample: Sample, frame: NativeFrame | undefined) {
+	for (const value of frame?.message.content ?? []) {
+		const block = value as { type: string; content?: string | { type: string; text?: string }[] };
+		if (block.type !== "tool_result") continue;
+		const content = block.content;
+		const chars =
+			typeof content === "string"
+				? content.length
+				: (content ?? []).reduce((sum, item) => sum + (item.type === "text" ? (item.text?.length ?? 0) : 0), 0);
+		sample.toolChars += chars;
+		sample.toolResults++;
+		sample.largestToolChars = Math.max(sample.largestToolChars, chars);
+	}
+}
+
+export function claudeStream(
+	inventory: string,
+	lifetime: AbortSignal,
+	publish?: (sample: PerformanceStats) => void,
+) {
+	const runClaudeRequest = createClaudeRunner(lifetime);
+	// Rejecting inline definitions does not rule out ordinary deferred tools.
+	const nativeRejected = new Set<string>();
+	const inlineRejected = new Set<string>();
 	return function streamClaudeCode(
 		model: Model<Api>,
 		sourceContext: TranscriptContext,
 		options?: SimpleStreamOptions,
 	): AssistantMessageEventStream {
+		const started = performance.now();
+		const sample = emptyStats();
 		const stream = createAssistantMessageEventStream();
 		const output: AssistantMessage = {
 			role: "assistant",
@@ -374,44 +400,66 @@ export function claudeStream(inventory: string, lifetime: AbortSignal) {
 		void (async () => {
 			try {
 				const context = { ...sourceContext, messages: prepareMessages(sourceContext.messages, model) };
-				const native = nativeRejected.has(model.id) ? undefined : prepareNativeTranscript(context.messages);
+				const tools = prepareTools(getCurrentTools(context.messages));
+				const native = nativeRejected.has(model.id) ? undefined : prepareNativeTranscript(context.messages, tools);
 				const signal = AbortSignal.any([
 					lifetime,
 					...(options?.signal ? [options.signal] : []),
 					AbortSignal.timeout(options?.timeoutMs || 300_000),
 				]);
 				// Both forms offer the current tools, so tool names map back the same way.
-				const piNames = prepareTools(getCurrentTools(context.messages)).piNames;
-				const translator = new EventTranslator(model, output, stream, piNames);
-				// Native: the system prompt and tools of the first request stay fixed and
-				// later changes are injected in place. Collapsed: the current ones lead.
-				const request = (plan: NativeTranscriptPlan | undefined) => {
-					const transcript = plan ? context : collapseSystemMessages(context);
-					const initial = plan ? getInitialSystemMessage(transcript.messages) : undefined;
+				const translator = new EventTranslator(model, output, stream, tools.piNames);
+				const onEvent = (event: AnthropicStreamEvent) => {
+					if (!sample.firstTokenCount && event.type === "content_block_delta") {
+						const delta = event.delta;
+						if (
+							(delta.type === "text_delta" && delta.text) ||
+							(delta.type === "thinking_delta" && delta.thinking) ||
+							(delta.type === "input_json_delta" && delta.partial_json)
+						) {
+							sample.firstTokenMs = performance.now() - started;
+							sample.firstTokenCount = 1;
+						}
+					}
+					translator.event(event);
+				};
+				// Replay frames and snapshots ignore system messages. Only the leading
+				// prompt and native injections differ on a collapsed retry.
+				const frames = prepareFrames(context.messages);
+				const initialSystemMessages = getInitialSystemMessages(context.messages);
+				const initial = getInitialSystemMessage(context.messages);
+				countResults(sample, frames.at(-1));
+				const request = (plan: NativeTranscriptPlan | undefined, preparing: number) => {
+					const systemPrompt = plan
+						? initial
+							? getSystemMessageText(initial)
+							: ""
+						: getCurrentSystemPrompt(context.messages);
+					sample.prepareMs += performance.now() - preparing;
+					sample.prepareCount++;
 					return runClaudeRequest({
+						sample,
+						sessionId: options?.disableContinuation ? undefined : options?.sessionId,
 						model: model.id,
-						frames: prepareFrames(transcript.messages),
-						systemPrompt: plan
-							? initial
-								? getSystemMessageText(initial)
-								: ""
-							: getCurrentSystemPrompt(transcript.messages),
+						frames,
+						systemPrompt,
 						inventory,
 						signal,
-						manifest: prepareTools(getCurrentTools(transcript.messages)).manifest,
-						initialSystemMessages: getInitialSystemMessages(transcript.messages),
+						manifest: tools.manifest,
+						initialSystemMessages,
 						native: plan,
 						effort: !model.reasoning ? undefined : options?.reasoning === "minimal" ? "low" : options?.reasoning,
 						maxTokens: options?.maxTokens,
-						onEvent: (event) => translator.event(event),
+						onEvent,
 					});
 				};
 
 				stream.push({ type: "start", partial: output });
-				const response = await request(native).catch((error: unknown) => {
-					if (!(native && error instanceof NativeToolChangesRejected)) throw error;
-					nativeRejected.add(model.id);
-					return request(undefined);
+				const plan = native?.inline && inlineRejected.has(model.id) ? undefined : native;
+				const response = await request(plan, started).catch((error: unknown) => {
+					if (!(plan && error instanceof NativeToolChangesRejected)) throw error;
+					(plan.inline ? inlineRejected : nativeRejected).add(model.id);
+					return request(undefined, performance.now());
 				});
 				translator.finish(response.message, response.usage, response.initialSystemMessages);
 				output.providerThinkingLevel = options?.reasoning;
@@ -419,10 +467,38 @@ export function claudeStream(inventory: string, lifetime: AbortSignal) {
 				if (output.stopReason === "error" || output.stopReason === "aborted" || output.stopReason === "pending") {
 					throw new Error(output.errorMessage || `Claude Code ended with ${output.stopReason}`);
 				}
+				sample.completed = 1;
+				sample[response.path] = 1;
+				const { input, output: generated, cacheRead, cacheWrite } = output.usage;
+				sample.input = input;
+				sample.output = generated;
+				sample.cacheRead = cacheRead;
+				sample.cacheWrite = cacheWrite;
+				sample.lastInput = input + cacheRead + cacheWrite;
+				sample.lastWindow = model.contextWindow;
+				if (output.usage.reasoning !== undefined) {
+					sample.reasoning = output.usage.reasoning;
+					sample.reasoningOutput = generated;
+				}
+				if (sample.toolResults) {
+					sample.toolBatches = 1;
+					sample.warmToolBatches = sample.warm;
+					sample.largestBatchChars = sample.toolChars;
+					if (sample.toolChars >= LARGE_BATCH_CHARS) {
+						sample.largeBatches = 1;
+						sample.largeBatchWrites = cacheWrite;
+					}
+				}
+				// Separate successful warm and cold turns; a fallback contains both costs.
+				if (sample.firstTokenCount && response.path !== "fallback") {
+					sample[`${response.path}FirstCount`] = 1;
+					sample[`${response.path}FirstMs`] = sample.firstTokenMs;
+				}
 				stream.push({ type: "done", reason: output.stopReason, message: output });
 				stream.end();
 			} catch (error) {
 				output.stopReason = options?.signal?.aborted || lifetime.aborted ? "aborted" : "error";
+				sample[output.stopReason === "aborted" ? "aborted" : "failed"] = 1;
 				output.errorMessage = normalizeError(error);
 				// Failed generations, including overage events, must not dispatch any tools.
 				output.content = output.content.filter((block) => block.type !== "toolCall");
@@ -432,6 +508,8 @@ export function claudeStream(inventory: string, lifetime: AbortSignal) {
 				}
 				stream.push({ type: "error", reason: output.stopReason, error: output });
 				stream.end();
+			} finally {
+				publish?.(sample);
 			}
 		})();
 

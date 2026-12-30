@@ -3,7 +3,9 @@ import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
 import {
 	ErrorLine,
 	type MakeProps,
+	MonitoringIcon,
 	NeurologyIcon,
+	plugin,
 	RowList,
 	type ThingSettingsProps,
 	thingPage,
@@ -12,8 +14,12 @@ import {
 	useMessages,
 } from "@earendil-works/pi-roam/v1/web";
 import { ModelsRefreshedRow, ModelsRow } from "@earendil-works/pi-roam/v1/web/providers";
+import { SessionParts, sidePart } from "@earendil-works/pi-roam/v1/web/transcript";
 import { ClaudeCode } from "./contract.ts";
+import { PerformancePane, performanceMessages } from "./performance-pane.tsx";
 import { claudePlugin } from "./plugin.ts";
+
+const performancePane = plugin(claudePlugin.name).sidePart<undefined>("performance-pane");
 
 const messages = claudePlugin.messages({
 	en: {
@@ -84,5 +90,13 @@ export default defineFacet((_host, self) => {
 		make: { component: Make },
 		settings: { component: Settings, read },
 	});
-	self.contribute(Translations, messages.translations);
+	self.contribute(SessionParts, [
+		sidePart({
+			token: performancePane,
+			title: performanceMessages.message("title"),
+			icon: MonitoringIcon,
+			component: PerformancePane,
+		}),
+	]);
+	self.contribute(Translations, [...messages.translations, ...performanceMessages.translations]);
 });

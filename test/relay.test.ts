@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { TurnRelay, validUpstream } from "../transport/relay.ts";
+import { RelayServer, TurnRelay, validUpstream } from "../transport/relay.ts";
 import { startUpstream } from "./upstream.ts";
 
 test("relays only to Anthropic or a loopback fixture", () => {
@@ -21,13 +21,15 @@ test("forwards one rewritten request, captures it, and refuses the rest", async 
 	const upstream = await startUpstream();
 	t.after(upstream.close);
 	const events: string[] = [];
+	const listener = new RelayServer();
 	const relay = new TurnRelay(
 		upstream.url,
-		(body) => Buffer.from(body.toString().replace("draft", "rewritten")),
+		(body) => ({ body: Buffer.from(body.toString().replace("draft", "rewritten")) }),
 		(event) => events.push(event.type),
 	);
-	t.after(() => relay.close());
-	const base = await relay.start();
+	t.after(() => listener.close());
+	const base = await listener.start();
+	listener.begin(relay);
 	const post = (url: string, headers: Record<string, string> = {}) =>
 		fetch(url, {
 			method: "POST",
@@ -50,12 +52,24 @@ test("forwards one rewritten request, captures it, and refuses the rest", async 
 	assert.equal(second.status, 400);
 	await second.text();
 	assert.equal(relay.denied, 1);
+	listener.end();
+	assert.equal((await post(`${base}/v1/messages`)).status, 400);
 	assert.equal(upstream.requests.length, 1);
+	const next = new TurnRelay(upstream.url, (body) => ({ body }), () => {});
+	listener.begin(next);
+	const third = await post(`${base}/v1/messages`);
+	assert.equal(third.status, 200);
+	await third.text();
+	await next.settled();
+	assert.equal(next.capture.complete, true);
+	assert.equal(next.denied, 0);
+	assert.equal(upstream.requests.length, 2);
 });
 
 test("a request that cannot be rewritten is not forwarded", async (t) => {
 	const upstream = await startUpstream();
 	t.after(upstream.close);
+	const listener = new RelayServer();
 	const relay = new TurnRelay(
 		upstream.url,
 		() => {
@@ -63,8 +77,9 @@ test("a request that cannot be rewritten is not forwarded", async (t) => {
 		},
 		() => {},
 	);
-	t.after(() => relay.close());
-	const base = await relay.start();
+	t.after(() => listener.close());
+	const base = await listener.start();
+	listener.begin(relay);
 	const response = await fetch(`${base}/v1/messages`, { method: "POST", body: "{}" });
 	assert.equal(response.status, 400);
 	await response.text();
@@ -76,8 +91,10 @@ test("a request that cannot be rewritten is not forwarded", async (t) => {
 test("closes after Claude Code disconnects in the middle of a stream", async (t) => {
 	const upstream = await startUpstream();
 	t.after(upstream.close);
-	const relay = new TurnRelay(upstream.url, (body) => body, () => {});
-	const base = await relay.start();
+	const listener = new RelayServer();
+	const relay = new TurnRelay(upstream.url, (body) => ({ body }), () => {});
+	const base = await listener.start();
+	listener.begin(relay);
 	const client = new AbortController();
 	const response = await fetch(`${base}/v1/messages`, {
 		method: "POST",
@@ -88,7 +105,7 @@ test("closes after Claude Code disconnects in the middle of a stream", async (t)
 	client.abort();
 	await new Promise((resolve) => setTimeout(resolve, 200));
 	const closed = await Promise.race([
-		relay.close().then(() => "closed"),
+		listener.close().then(() => "closed"),
 		new Promise((resolve) => setTimeout(() => resolve("stuck"), 5000)),
 	]);
 	assert.equal(closed, "closed");
