@@ -1,3 +1,12 @@
 node_modules/
 *.log
 .env*
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite*
+coverage/
+*.tsbuildinfo
+.DS_Store
