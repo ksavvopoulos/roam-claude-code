@@ -260,6 +260,11 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
 }
 
 function assistantContent(message: AssistantMessage): NativeContentBlock[] {
+	// At max_tokens the only output can be signed thinking. Claude Code
+	// omits that unfinished turn and merges the surrounding user inputs.
+	// Mirror it only in replay (including system-boundary counting), never
+	// edit Roam's transcript or discard a partial answer or tool call.
+	if (message.stopReason === "length" && message.content.every((block) => block.type === "thinking")) return [];
 	const carrier = replayCarrier(message);
 	if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
 		return clone(carrier.message.content);

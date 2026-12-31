@@ -1,6 +1,6 @@
 {
 	"name": "roam-claude-code",
-	"version": "0.2.0",
+	"version": "0.2.1",
 	"description": "Use the local Claude Code CLI as a model provider on a single-user Pi. Roam owns the conversation and executes tools.",
 	"keywords": [
 		"pi-roam-plugin",

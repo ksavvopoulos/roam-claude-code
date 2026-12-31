@@ -15,7 +15,7 @@ The executable is `~/.local/bin/claude` or `claude` on the server's PATH. An opt
 
 ## Upgrade or remove
 
-Keep the installation folder in place. To upgrade, finish any active Claude turns, check `git status` for local edits and run `git fetch --tags` in that folder. Review the [release notes](../CHANGELOG.md) and check out the desired tag with `git switch --detach <tag>`. Run `pi-roam plugin check .` and review all pending plugin changes before `pi-roam apply`: it rolls out **all** pending changes. Follow any instructions from Roam about changed dependencies.
+Keep the installation folder in place. To upgrade, finish any active Claude turns, check `git status` for local edits and run `git fetch --tags` in that folder. Review the [release notes](../CHANGELOG.md) and check out the desired tag with `git switch --detach <tag>`. If the manifest or lockfile changed, run `npm ci --ignore-scripts` in a normal npm checkout, not over linked SDK directories. Run `pi-roam plugin check .` and review all pending plugin changes before `pi-roam apply`: it rolls out **all** pending changes. Follow any instructions from Roam about changed dependencies.
 
 To disable or uninstall, switch sessions to another provider first. `pi-roam plugin off roam-claude-code` disables it; `pi-roam plugin remove "$PWD"` from the plugin directory removes the folder source. Neither command signs you out of Claude Code.
 

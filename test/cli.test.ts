@@ -12,6 +12,7 @@ import { type Message, normalizeContext } from "@earendil-works/pi-roam/v1/worke
 import { modelsFromDiscovery } from "../models.ts";
 import { withoutCacheControl } from "../transport/rewrite.ts";
 import { claudeStream } from "../transport/stream.ts";
+import { makeReplayDiagnostic } from "../transport/transcript.ts";
 
 function reply(res: ServerResponse, index: number, tool: boolean) {
 	res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
@@ -183,5 +184,38 @@ process.execve(bin,[bin,...process.argv.slice(2)],{...process.env,HOME:home,CLAU
 			assert.deepEqual(histories[index + 1]!.slice(0, prefix.length), prefix, `cache prefix ${index + 1}`);
 		}
 		assert.deepEqual(histories.at(-1), histories.at(-2), "warm and cold histories agree");
+
+		// Simulate an interrupted turn after the tool result. A new process
+		// must replay that result and both pieces of the resume input together.
+		const signature = "fixture-signature";
+		const limited = {
+			...final,
+			stopReason: "length",
+			rawStopReason: "max_tokens",
+			content: [{ type: "thinking", thinking: "", thinkingSignature: signature }],
+		} satisfies Message;
+		const diagnostic = makeReplayDiagnostic(
+			{ role: "assistant", content: [{ type: "thinking", thinking: "", signature }] },
+			limited,
+		);
+		const resume = [
+			{ type: "text" as const, text: "Follow-up" },
+			{ type: "text" as const, text: "Resume" },
+		];
+		const resumed = await ask(
+			[
+				...messages,
+				{ ...limited, diagnostics: [diagnostic] },
+				{ role: "user", content: resume, timestamp: 10 },
+			],
+			"resume",
+		);
+		assert.equal(resumed.stopReason, "stop", resumed.errorMessage);
+		assert.equal(calls.length, toolCount + 3);
+		const previous = calls.at(-2)!.results;
+		assert.deepEqual(
+			withoutCacheControl(calls.at(-1)!.results),
+			withoutCacheControl([...previous.slice(0, -1), [...(previous.at(-1) as unknown[]), ...resume]]),
+		);
 	},
 );

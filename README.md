@@ -25,11 +25,12 @@ Use a locally signed-in Claude Code CLI as a model provider in **single-user Pi 
 
 ## Install
 
-With Pi Roam running, clone a release on the server. Review the source before installation. No `npm install` is required for a normal installation.
+With Pi Roam running, clone a release on the server. Review the source before installation. The locked install below satisfies Roam’s dependency check without running package install scripts.
 
 ```sh
-git clone --branch v0.2.0 https://github.com/ksavvopoulos/roam-claude-code.git
+git clone --branch v0.2.1 https://github.com/ksavvopoulos/roam-claude-code.git
 cd roam-claude-code
+npm ci --ignore-scripts
 pi-roam plugin check .
 pi-roam plugin install "$PWD" --yes
 ```

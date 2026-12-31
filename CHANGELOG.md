@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.1] - 2026-12-31
+
+### Fixed
+
+- Resume an existing conversation when a previous response reached its output limit with thinking only. Replay now matches Claude Code's grouping of the preceding tool results and the next user message. The saved transcript is unchanged. Partial answers and tool calls remain in the replay.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

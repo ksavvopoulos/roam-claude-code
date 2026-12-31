@@ -236,3 +236,41 @@ test("same-name tool changes keep the initial schema and replace it in place", (
 		}],
 	}]);
 });
+
+test("thinking-only output at the token limit cannot split a resumed user frame or shift system changes", () => {
+	const thinking = { type: "thinking", thinking: "", signature: "signed" } as const;
+	const partial: AssistantMessage = {
+		...assistant,
+		stopReason: "length",
+		content: [{ type: "thinking", thinking: "", thinkingSignature: thinking.signature }],
+	};
+	const native: NativeMessage = { role: "assistant", content: [thinking] };
+	const saved = { ...partial, diagnostics: [makeReplayDiagnostic(native, partial)] };
+	const resume: Message = { role: "user", content: "continue", timestamp: 3 };
+	const history = [
+		system({ toolsAdded: [tool("read")] }),
+		user,
+		system({ content: "update" }),
+		saved,
+		resume,
+		assistant,
+		system({ content: "tail" }),
+		user,
+	];
+	const before = structuredClone(history);
+	const frames = prepareFrames(history);
+	assert.deepEqual(frames.map((frame) => frame.type), ["user", "assistant", "user"]);
+	assert.deepEqual(frames[0]!.message.content, [{ type: "text", text: "question" }, { type: "text", text: "continue" }]);
+	assert.deepEqual(prepareNativeTranscript(history)?.systemInjections.map((item) => item.beforeAssistant), [0, null]);
+	assert.deepEqual(history, before);
+	for (const block of [
+		{ type: "text", text: "partial answer" },
+		{ type: "toolCall", id: "call", name: "read", arguments: {} },
+	] as const) {
+		const visible = { ...partial, content: [...partial.content, block] };
+		const wire = block.type === "text" ? block : { type: "tool_use" as const, id: block.id, name: "mcp__pi__read", input: {} };
+		const mixed = { ...native, content: [thinking, wire] };
+		const entry = { ...visible, diagnostics: [makeReplayDiagnostic(mixed, visible)] };
+		assert.deepEqual(prepareFrames([user, entry, resume])[1]?.message.content, mixed.content);
+	}
+});
