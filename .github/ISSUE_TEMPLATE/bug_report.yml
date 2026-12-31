@@ -1,0 +1,29 @@
+name: Bug report
+description: Report reproducible, non-sensitive behavior.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a possible vulnerability, follow the [security policy](https://github.com/ksavvopoulos/roam-claude-code/security/policy) instead.
+        Never paste login output, account details, tokens, environment variables, relay URLs, logs or private conversations.
+  - type: input
+    id: versions
+    attributes:
+      label: Versions and platform
+      description: Plugin, Pi Roam, Node.js, Claude Code and Linux distribution. Omit usernames and hostnames.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Use synthetic input. Include whether this was a new conversation or a continuation after a tool call.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: Describe the symptoms in your own words. For performance issues, include only relevant numeric counters.
+    validations:
+      required: true

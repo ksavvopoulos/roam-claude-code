@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest an improvement for single-user Pi Roam.
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: Describe the use case without private prompts, account details or project data.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Include any alternatives and how you would verify the change.
+    validations:
+      required: true

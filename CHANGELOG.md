@@ -4,6 +4,7 @@
 
 ### Added
 
+- Publish under the MIT license with third-party notices, contribution and security guidelines, and a guide to interpreting the performance counters.
 - Reuse compatible Claude Code processes across conversation turns and Roam tool calls. Each session worker keeps up to two idle processes for five minutes. Authentication is still checked for each generation.
 - Add the **Claude Performance** session panel in English and German. Session-local numeric totals survive restarts and include startup and first-token timings, cache usage, warm reuse, and large tool-result batches. No transcript or credential data is added to the counters.
 - Add a locked development environment and GitHub Actions checks for pull requests, releases and pushes to `main`. The default tests use local fixtures without a Claude account.

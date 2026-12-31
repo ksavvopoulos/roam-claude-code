@@ -6,8 +6,12 @@
 		"pi-roam-plugin",
 		"claude-code"
 	],
-	"license": "UNLICENSED",
+	"license": "MIT",
 	"private": true,
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/ksavvopoulos/roam-claude-code.git"
+	},
 	"type": "module",
 	"exports": {
 		"./contract": "./contract.ts"
